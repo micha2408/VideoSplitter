@@ -141,6 +141,10 @@ VideoWidget::VideoWidget(QWidget *parent)
     menuEdit->addAction("Radieren  [R]",         this, [this] { triggerTool(Qt::Key_R, true); });
     menuEdit->addAction("Wiederherstellen  [W]", this, [this] { triggerTool(Qt::Key_W, true); });
     menuEdit->addAction("Seitenverhältnis …  [A]", this, [this] { triggerTool(Qt::Key_A); });
+    menuEdit->addSeparator();
+    // Nur in der Pause: aktuelles Bild wird Anfang bzw. Ende der Auswahl
+    menuEdit->addAction("Aktuelles Bild als Anfang  [B]", this, [this] { setRangeBoundToCurrent(true); });
+    menuEdit->addAction("Aktuelles Bild als Ende  [E]",   this, [this] { setRangeBoundToCurrent(false); });
 
     QMenu *menuFx = new QMenu("Effekte", bar);
     bar->addMenu(menuFx);
@@ -194,22 +198,8 @@ VideoWidget::VideoWidget(QWidget *parent)
             });
 
     menuFx->addSeparator();
-    m_actBgRemove = menuFx->addAction("Hintergrund entfernen (ComfyUI)", this, [this]
-                                      {
-                                          if (m_bgRemover)
-                                          {
-                                              m_bgRemover->cancel();
-                                              m_bgRemover->deleteLater();
-                                              m_bgRemover = nullptr;
-                                              m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)");
-                                              setWindowTitle("VideoConverter");
-                                              logMessage("Hintergrund entfernen abgebrochen");
-                                          }
-                                          else
-                                          {
-                                              startBgRemoval();
-                                          }
-                                      });
+    m_actBgRemove = menuFx->addAction("Hintergrund entfernen (ComfyUI)  [H]", this,
+                                      &VideoWidget::toggleBgRemoval);
     menuFx->addSeparator();
     menuFx->addAction("Hintergrund wiederherstellen", this, [this]
                       {
@@ -558,11 +548,22 @@ void VideoWidget::keyPressEvent(QKeyEvent *event)
 }
 
 // Werkzeuge der Videoansicht: R radiert, W stellt wieder her (im Modus jeweils
-// Umschalten), A wählt das Seitenverhältnis
+// Umschalten), A wählt das Seitenverhältnis. H entfernt den Hintergrund
+// (bzw. bricht ab) und gilt auch in der Grid-Ansicht.
 bool VideoWidget::handleToolKey(const QKeyEvent *ke)
 {
     if (ke->modifiers() & ~Qt::KeypadModifier) return false;
     const int key = ke->key();
+    if (key == Qt::Key_H)
+    {
+        if (!ke->isAutoRepeat()) toggleBgRemoval();
+        return true;
+    }
+    if (key == Qt::Key_B || key == Qt::Key_E)
+    {
+        if (!ke->isAutoRepeat()) setRangeBoundToCurrent(key == Qt::Key_B);
+        return true;
+    }
     if (key != Qt::Key_R && key != Qt::Key_W && key != Qt::Key_A) return false;
     if (!ke->isAutoRepeat()) triggerTool(key);
     return true;
@@ -968,6 +969,28 @@ void VideoWidget::onRangeChanged()
     else               displayCurrent();
 }
 
+// Pausiert: das angezeigte Bild wird erstes (B) bzw. letztes (E) ausgewähltes
+// Frame. Liegt es jenseits des anderen Endes, rückt dieses mit.
+void VideoWidget::setRangeBoundToCurrent(bool lower)
+{
+    if (!m_paused || m_fillingMap || m_bigMap.isEmpty()) return;
+    const int src = sourceIndex(m_playIndex);
+    if (src < 0 || src >= m_bigMap.size()) return;
+
+    if (lower)
+    {
+        if (src > m_rangeSlider->upperValue()) m_rangeSlider->setUpperValue(src);
+        m_rangeSlider->setLowerValue(src);
+    }
+    else
+    {
+        if (src < m_rangeSlider->lowerValue()) m_rangeSlider->setLowerValue(src);
+        m_rangeSlider->setUpperValue(src);
+    }
+    endSliderPreview();
+    logMessage(QString("%1 auf Frame %2 gesetzt").arg(lower ? "Anfang" : "Ende").arg(src));
+}
+
 void VideoWidget::lowerValueChanged(int value)
 {
     m_labelLower->setText(QString::number(value));
@@ -1121,7 +1144,7 @@ void VideoWidget::doDropEvent(const QString &pathAndUrl)
     m_playTimer.stop();
     if (m_extractor) { m_extractor->cancel(); m_extractor->deleteLater(); m_extractor = nullptr; }
     if (m_bgRemover) { m_bgRemover->cancel(); m_bgRemover->deleteLater(); m_bgRemover = nullptr; }
-    m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)");
+    m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)  [H]");
     m_actBgRemove->setEnabled(false);
 
     m_bigMap.clear();
@@ -1357,24 +1380,53 @@ QString frameListText(const QList<int> &keys)
 }
 } // namespace
 
+// Menü "Effekte" und Taste H: startet das Entfernen oder bricht es ab
+void VideoWidget::toggleBgRemoval()
+{
+    if (m_bgRemover)
+    {
+        m_bgRemover->cancel();
+        m_bgRemover->deleteLater();
+        m_bgRemover = nullptr;
+        m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)  [H]");
+        setWindowTitle("VideoConverter");
+        logMessage("Hintergrund entfernen abgebrochen");
+    }
+    else
+    {
+        startBgRemoval();
+    }
+}
+
 void VideoWidget::startBgRemoval()
 {
-    if (m_bigMap.isEmpty()) return;
-
-    // Only process frames in current slider range with step
-    auto sliders = getSliderValues();
+    if (m_fillingMap || m_bigMap.isEmpty()) return;
 
     QMap<int, QPixmap> toProcess;
-    for (int i = sliders.first; i <= sliders.last; i += sliders.step)
+    if (m_paused)
     {
-        if (i >= 0 && i < m_bigMap.size())
+        // Pausiert: nur das aktuell angezeigte Bild bearbeiten
+        const int src = sourceIndex(m_playIndex);
+        if (src >= 0 && src < m_bigMap.size())
         {
-            toProcess[i] = m_bigMap[i];
+            toProcess[src] = m_bigMap[src];
+        }
+    }
+    else
+    {
+        // Alle ausgewählten Frames im Slider-Bereich mit Schrittweite
+        auto sliders = getSliderValues();
+        for (int i = sliders.first; i <= sliders.last; i += sliders.step)
+        {
+            if (i >= 0 && i < m_bigMap.size())
+            {
+                toProcess[i] = m_bigMap[i];
+            }
         }
     }
     if (toProcess.isEmpty()) return;
 
-    m_actBgRemove->setText("Abbrechen");
+    m_actBgRemove->setText("Abbrechen  [H]");
     setWindowTitle(QString("Hintergrund wird entfernt … (0/%1)").arg(toProcess.size()));
 
     m_bgRemover = new ComfyBgRemover("http://127.0.0.1:8188", this);
@@ -1384,7 +1436,7 @@ void VideoWidget::startBgRemoval()
     connect(m_bgRemover, &ComfyBgRemover::error, this, [this](const QString &msg)
             {
                 setWindowTitle("Fehler: " + msg);
-                m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)");
+                m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)  [H]");
                 logMessage("Hintergrund entfernen fehlgeschlagen: " + msg);
                 m_bgRemover->deleteLater();
                 m_bgRemover = nullptr;
@@ -1419,7 +1471,7 @@ void VideoWidget::onBgProgress(int done, int total)
 void VideoWidget::onBgFinished()
 {
     setWindowTitle("VideoConverter");
-    m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)");
+    m_actBgRemove->setText("Hintergrund entfernen (ComfyUI)  [H]");
     logMessage("Hintergrund entfernen fertig");
     m_bgRemover->deleteLater();
     m_bgRemover = nullptr;

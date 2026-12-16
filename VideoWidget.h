@@ -274,6 +274,8 @@ private slots:
     void speedValueChanged(int value);
     void playTick();
     void togglePause();
+    void toggleBgRemoval();
+    void setRangeBoundToCurrent(bool lower);
     void startBgRemoval();
     void onBgFrameReady(int index, QPixmap result);
     void onBgProgress(int done, int total);

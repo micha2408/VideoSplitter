@@ -215,6 +215,8 @@ private:
     // Liste der bereits existierenden Zieldateien der gewählten Formate
     QStringList existingExportTargets(const QString &dir, const QString &base,
                                       bool webm, bool mp4, bool gif, bool png) const;
+    // Dateinamen (ohne Pfad) des Einzelbilder-Exports: Präfix + Folgenummer
+    static QStringList singleFrameNames(const QString &prefix, int count);
     // Größe des zu exportierenden Einzelbildes (proportional skaliert)
     QSize exportImageSize() const;
     // Maße eines Quellframes nach Anwendung des Crop-Rechtecks — die Groesse,
@@ -283,9 +285,11 @@ private slots:
     void openFile();
     void saveSpriteSheet(const QString &path);
     void saveVideo(const QString &path);
-    void exportDialog();
+    // singleFrames: alle ausgewählten Frames als einzelne PNG-Dateien speichern
+    void exportDialog(bool singleFrames);
     void runExport(const QString &dir, const QString &baseName,
                    bool webm, bool mp4, bool gif, bool png);
+    void saveSingleFrames(const QString &dir, const QString &prefix);
     void openWithExplorer();
     void openWithUrl();
     void openWithXnView();

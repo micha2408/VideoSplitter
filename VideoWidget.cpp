@@ -38,6 +38,7 @@
 #include <QCursor>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QProgressDialog>
 #include <QFormLayout>
 #include <QLineEdit>
 #include <QPushButton>
@@ -121,7 +122,8 @@ VideoWidget::VideoWidget(QWidget *parent)
 
     QMenu *menuSave = new QMenu("Speichern", bar);
     bar->addMenu(menuSave);
-    menuSave->addAction("Exportieren …", this, &VideoWidget::exportDialog);
+    menuSave->addAction("Exportieren …",  this, [this] { exportDialog(false); });
+    menuSave->addAction("Einzelbilder …", this, [this] { exportDialog(true); });
     menuSave->addSeparator();
     QMenu *menuOpenWith = menuOpen->addMenu("Öffnen mit …");
     menuOpenWith->addAction("Explorer/Website",  this, &VideoWidget::openWithExplorer);
@@ -1527,7 +1529,7 @@ constexpr int kTransparentAlpha  = 32;
 constexpr int kTransparentPixels = 10;
 } // namespace
 
-void VideoWidget::exportDialog()
+void VideoWidget::exportDialog(bool singleFrames)
 {
     if (m_bigMap.isEmpty()) return;
 
@@ -1556,9 +1558,14 @@ void VideoWidget::exportDialog()
     // 1b. Subordner (optional): verschiebt den Dateinamen in einen Unterordner
     QCheckBox *cbSub   = new QCheckBox("Subordner", &dlg);
     QLineEdit *subEdit = new QLineEdit(&dlg);
-    const bool subOn = s.value("export/subOn", false).toBool();
-    subEdit->setText(s.value("export/sub").toString());
+    const bool savedSubOn = s.value("export/subOn", false).toBool();
+    const bool subOn      = savedSubOn || singleFrames;
+    // Einzelbilder erzwingen den Subordner: war er zuletzt aus, wandert der
+    // Dateiname wie beim Anhaken in den Subordner
+    subEdit->setText(savedSubOn || !singleFrames ? s.value("export/sub").toString()
+                                                 : nameEdit->text());
     cbSub->setChecked(subOn);
+    cbSub->setEnabled(!singleFrames);
     subEdit->setEnabled(subOn);
     if (subOn) nameEdit->setText(exportDefaultName()); // Vorgabename inkl. Hash
     // Toggle erst nach dem Setzen des Startzustands verbinden
@@ -1606,14 +1613,16 @@ void VideoWidget::exportDialog()
     dirRow->addWidget(dirEdit);
     dirRow->addWidget(browseBtn);
 
-    // 3. Mehrere Frames: Mehrfachauswahl der Formate (Einzelbild: immer PNG)
+    // 3. Mehrere Frames: Mehrfachauswahl der Formate (Einzelbild und
+    //    Einzelbilder-Export: immer PNG)
+    const bool chooseFormats = !single && !singleFrames;
     QCheckBox *cbWebm = nullptr;
     QCheckBox *cbMp4  = nullptr;
     QCheckBox *cbGif  = nullptr;
     QCheckBox *cbPng  = nullptr;
     QHBoxLayout *fmtRow = new QHBoxLayout;
 
-    if (!single)
+    if (chooseFormats)
     {
         cbWebm = new QCheckBox("WEBM", &dlg);
         cbMp4  = new QCheckBox("MP4",  &dlg);
@@ -1635,13 +1644,18 @@ void VideoWidget::exportDialog()
     form->addRow("Dateiname:", nameEdit);
     form->addRow(cbSub,        subEdit);
     form->addRow("Ordner:",    dirRow);
-    if (single)
+    if (chooseFormats)
     {
-        delete fmtRow;
+        form->addRow("Formate:", fmtRow);
     }
     else
     {
-        form->addRow("Formate:", fmtRow);
+        delete fmtRow;
+    }
+    if (singleFrames)
+    {
+        form->addRow(new QLabel("Alle ausgewählten Frames werden als Einzelbilder "
+                                "im PNG-Format gespeichert.", &dlg));
     }
 
     // 4. Export starten oder abbrechen
@@ -1657,7 +1671,7 @@ void VideoWidget::exportDialog()
 
     // Bei jeder Änderung prüfen, ob eine der Zieldateien schon existiert.
     // Dateiname-Feld wird dann rot, Tooltip nennt die betroffenen Dateien.
-    auto validate = [this, single, nameEdit, subEdit, cbSub, dirEdit]()
+    auto validate = [this, single, singleFrames, frameCount, nameEdit, subEdit, cbSub, dirEdit]()
     {
         QString dir = dirEdit->text().trimmed();
         const QString sub = subEdit->text().trimmed();
@@ -1665,9 +1679,26 @@ void VideoWidget::exportDialog()
             dir = QDir::cleanPath(dir + "/" + sub);
 
         const QString base = nameEdit->text().trimmed();
-        // immer alle möglichen Formate prüfen (beim Einzelbild nur PNG)
-        const QStringList existing = base.isEmpty() ? QStringList()
-            : existingExportTargets(dir, base, !single, !single, !single, true);
+        QStringList existing;
+        if (!base.isEmpty() && singleFrames)
+        {
+            const QDir target(dir);
+            for (const QString &name : singleFrameNames(base, frameCount))
+            {
+                if (!target.exists(name)) continue;
+                if (existing.size() == 10)   // Tooltip kurz halten
+                {
+                    existing << "…";
+                    break;
+                }
+                existing << target.filePath(name);
+            }
+        }
+        else if (!base.isEmpty())
+        {
+            // immer alle möglichen Formate prüfen (beim Einzelbild nur PNG)
+            existing = existingExportTargets(dir, base, !single, !single, !single, true);
+        }
         if (existing.isEmpty())
         {
             nameEdit->setStyleSheet(QString());
@@ -1684,7 +1715,7 @@ void VideoWidget::exportDialog()
     connect(subEdit,  &QLineEdit::textChanged, &dlg, validate);
     connect(dirEdit,  &QLineEdit::textChanged, &dlg, validate);
     connect(cbSub,  &QCheckBox::toggled, &dlg, validate);
-    if (!single)
+    if (chooseFormats)
     {
         connect(cbWebm, &QCheckBox::toggled, &dlg, validate);
         connect(cbMp4,  &QCheckBox::toggled, &dlg, validate);
@@ -1696,11 +1727,20 @@ void VideoWidget::exportDialog()
     const int result = dlg.exec();
 
     // Parameter immer merken – bleiben so auch nach Abbruch erhalten
-    s.setValue("export/name",  nameEdit->text());
-    s.setValue("export/subOn", cbSub->isChecked());
-    s.setValue("export/sub",   subEdit->text());
+    if (singleFrames && !savedSubOn)
+    {
+        // Der Subordner war hier nur erzwungen: für den normalen Export wie beim
+        // Abhaken zurück in den Dateinamen, die Einstellung selbst bleibt aus
+        s.setValue("export/name", subEdit->text());
+    }
+    else
+    {
+        s.setValue("export/name",  nameEdit->text());
+        s.setValue("export/subOn", cbSub->isChecked());
+        s.setValue("export/sub",   subEdit->text());
+    }
     s.setValue("export/dir",   dirEdit->text());
-    if (!single)
+    if (chooseFormats)
     {
         s.setValue("export/webm", cbWebm->isChecked());
         s.setValue("export/mp4",  cbMp4->isChecked());
@@ -1716,6 +1756,11 @@ void VideoWidget::exportDialog()
     const QString sub = subEdit->text().trimmed();
     if (cbSub->isChecked() && !sub.isEmpty())
         dir = QDir::cleanPath(dir + "/" + sub);   // Export in Ordner/Subordner
+    if (singleFrames)
+    {
+        saveSingleFrames(dir, base);
+        return;
+    }
     if (single)
     {
         // Einzelbild: es entsteht immer genau eine PNG-Datei
@@ -2260,6 +2305,58 @@ void VideoWidget::saveVideo(const QString &path)
             });
 
     exporter->exportFrames(toExport, opts);
+}
+
+// Mindestens vierstellig, damit die Dateien auch nach Namen richtig sortieren
+QStringList VideoWidget::singleFrameNames(const QString &prefix, int count)
+{
+    const int digits = qMax(4, int(QString::number(count).size()));
+    QStringList names;
+    names.reserve(count);
+    for (int i = 1; i <= count; ++i)
+    {
+        names << prefix + QString("_%1.png").arg(i, digits, 10, QLatin1Char('0'));
+    }
+    return names;
+}
+
+// Alle ausgewählten Frames mit Zuschnitt und Seitenverhältnis in voller Größe
+// als prefix_0001.png, prefix_0002.png … speichern
+void VideoWidget::saveSingleFrames(const QString &dir, const QString &prefix)
+{
+    const QList<int> keys = selectedKeys();
+    if (keys.isEmpty()) return;
+
+    QDir().mkpath(dir);
+    const QDir target(dir);
+    const QStringList names = singleFrameNames(prefix, int(keys.size()));
+
+    QProgressDialog progress("Einzelbilder werden gespeichert …", "Abbrechen",
+                             0, int(keys.size()), this);
+    progress.setWindowTitle("Exportieren");
+    progress.setWindowModality(Qt::WindowModal);
+
+    for (int i = 0; i < keys.size(); ++i)
+    {
+        progress.setValue(i);
+        if (progress.wasCanceled())
+        {
+            logMessage(QString("Export abgebrochen: %1 von %2 Einzelbildern gespeichert in %3")
+                           .arg(i).arg(keys.size()).arg(dir));
+            return;
+        }
+        const QString file = target.filePath(names[i]);
+        if (!preparedFrame(keys[i]).save(file, "PNG"))
+        {
+            progress.reset();
+            logMessage("Export fehlgeschlagen: " + file);
+            QMessageBox::warning(this, "Export-Fehler", "Konnte nicht speichern:\n" + file);
+            return;
+        }
+    }
+    progress.setValue(int(keys.size()));
+    logMessage(QString("Exportiert: %1 Einzelbilder nach %2 (%3 … %4)")
+                   .arg(QString::number(keys.size()), dir, names.first(), names.last()));
 }
 
 void VideoWidget::saveSpriteSheet(const QString &path)

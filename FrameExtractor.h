@@ -33,6 +33,7 @@ private slots:
 private:
     void runExtract();
     void loadFrames();
+    void releaseProcess();
 
     QString        m_ffmpeg;
     QString        m_videoPath;

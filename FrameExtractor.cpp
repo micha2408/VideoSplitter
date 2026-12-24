@@ -23,7 +23,11 @@ void FrameExtractor::extract(const QString &videoPath)
     }
 
     // ffprobe: fps und Frameanzahl ermitteln
-    const QString ffprobe = QFileInfo(m_ffmpeg).absolutePath() + "/ffprobe";
+    // Liegt neben ffmpeg; ohne Pfadangabe wird es wie ffmpeg im PATH gesucht
+    const QFileInfo ffmpegInfo(m_ffmpeg);
+    const QString ffprobe = ffmpegInfo.fileName() == m_ffmpeg
+                                ? QStringLiteral("ffprobe")
+                                : ffmpegInfo.absolutePath() + "/ffprobe";
     QStringList probeArgs = {
         "-v", "quiet",
         "-select_streams", "v:0",
@@ -38,8 +42,7 @@ void FrameExtractor::extract(const QString &videoPath)
     m_process->start(ffprobe, probeArgs);
     if (!m_process->waitForStarted(3000))
     {
-        m_process->deleteLater();
-        m_process = nullptr;
+        releaseProcess();
         // ffprobe nicht gefunden — direkt extrahieren mit Default-fps
         runExtract();
     }
@@ -48,8 +51,7 @@ void FrameExtractor::extract(const QString &videoPath)
 void FrameExtractor::onProbeFinished(int exitCode)
 {
     const QString out = m_process->readAllStandardOutput().trimmed();
-    m_process->deleteLater();
-    m_process = nullptr;
+    releaseProcess();
 
     // Format: "num/den,nb_frames"  e.g. "30000/1001,450"
     if (exitCode == 0 && !out.isEmpty())
@@ -93,8 +95,7 @@ void FrameExtractor::runExtract()
     if (!m_process->waitForStarted(3000))
     {
         emit error("ffmpeg nicht gefunden — ist es im PATH?");
-        m_process->deleteLater();
-        m_process = nullptr;
+        releaseProcess();
     }
 }
 
@@ -117,8 +118,7 @@ void FrameExtractor::onExtractOutput()
 void FrameExtractor::onExtractFinished(int exitCode)
 {
     m_stderrBuf += m_process->readAllStandardError();
-    m_process->deleteLater();
-    m_process = nullptr;
+    releaseProcess();
 
     if (exitCode != 0)
     {
@@ -191,8 +191,7 @@ void FrameExtractor::extractFirstFrame(const QString &videoPath, QSize maxSize)
     m_process->start(m_ffmpeg, args);
     if (!m_process->waitForStarted(3000))
     {
-        m_process->deleteLater();
-        m_process = nullptr;
+        releaseProcess();
         emit firstFrameReady(videoPath, QPixmap());
     }
 }
@@ -201,8 +200,7 @@ void FrameExtractor::onFirstFrameFinished(int exitCode)
 {
     const QString src     = m_videoPath;
     const QString outPath = m_tempDir.path() + "/preview.png";
-    m_process->deleteLater();
-    m_process = nullptr;
+    releaseProcess();
 
     QPixmap px;
     if (exitCode == 0) px.load(outPath);
@@ -211,12 +209,20 @@ void FrameExtractor::onFirstFrameFinished(int exitCode)
     emit firstFrameReady(src, px);
 }
 
+// Prozess abkoppeln und freigeben. Ohne disconnect() können bis zum Löschen noch
+// Signale eintreffen, deren Slots auf das bereits leere m_process zugreifen.
+void FrameExtractor::releaseProcess()
+{
+    m_process->disconnect(this);
+    m_process->deleteLater();
+    m_process = nullptr;
+}
+
 void FrameExtractor::cancel()
 {
     if (m_process)
     {
         m_process->kill();
-        m_process->deleteLater();
-        m_process = nullptr;
+        releaseProcess();
     }
 }

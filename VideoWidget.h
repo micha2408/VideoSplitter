@@ -22,6 +22,7 @@
 class RangeSlider;
 class QStackedWidget;
 class QVBoxLayout;
+class QMimeData;
 class ComfyBgRemover;
 class VideoExporter;
 class FrameExtractor;
@@ -47,6 +48,11 @@ private:
                                 const QString &targetDir,
                                 bool overwrite = false);
     void doDropEvent(const QString &path);
+    // Datei oder Videolink ("pfad" bzw. "url,webseite") aus dem Drop, leer = nichts
+    QString droppedPath(const QMimeData &m);
+    static bool isImageFile(const QString &path);
+    // Bild aus Datei oder http-Adresse
+    static QPixmap loadImage(const QString &path);
     // All captured frames (contiguous, index 0..size()-1)
     QVector<QPixmap> m_bigMap;
     QVector<QPixmap> m_bigMapBackup;
@@ -60,14 +66,59 @@ private:
     // Ausschalten erhalten bleibt (leer = für dieses Video noch nie aktiviert).
     bool          m_pingPong = false;
     QVector<bool> m_pingEnabled;
-    // Schlüssel (Original oder PingPong-Kopie) → Index in m_bigMap
+    // Schlüssel (Original oder PingPong-Kopie) → Index in m_bigMap,
+    // -1 = Frame des VideoAnhangs
     int  sourceIndex(int key) const;
     void setPingPong(bool on);
     // VideoAnhang-Modus: das Grid bekommt ein unteres Panel für ein eigenes,
     // vom Bereichsregler unabhängiges Video. Schließt PingPong aus.
-    // Das Laden dieses Videos folgt später, bisher ist nur der Platz reserviert.
-    bool m_videoAttach = false;
+    // Seine Frames kommen in Vorschau und Export hinter die Frames des
+    // Hauptvideos. Der Zuschnitt gilt nur für das Hauptvideo.
+    // Jeder Frame behält seinen Schlüssel (ab kAttachBase, fortlaufend vergeben)
+    // auch beim Verschieben; die Reihenfolge steht in m_attachOrder.
+    static constexpr int kAttachBase = 1 << 24;
+    static bool isAttachKey(int key) { return key >= kAttachBase; }
+    struct AttachItem
+    {
+        QPixmap image;            // in Originalgröße
+        QPixmap original;         // vor "Hintergrund entfernen"
+        bool    enabled = true;
+    };
+    bool                   m_videoAttach = false;
+    QHash<int, AttachItem> m_attachItems;
+    QList<int>             m_attachOrder;
+    int                    m_nextAttachKey   = kAttachBase;
+    FrameExtractor        *m_attachExtractor = nullptr;
     void setVideoAttach(bool on);
+    // Neues Video ersetzt alle bisherigen Frames, sobald es geladen ist;
+    // Name und Herkunft werden nicht gemerkt
+    void loadAttachment(const QString &path);
+    void stopAttachExtractor();
+    void insertAttachItems(int pos, const QList<AttachItem> &items);
+    void moveAttachItem(int key, int pos);
+    void refreshAttachment();
+    // Zuletzt gelöschter Frame; bleibt liegen, bis der nächste ihn ersetzt
+    static constexpr int kTrashKey = kAttachBase - 1;   // nur zum Ziehen
+    AttachItem m_trash;
+    void moveToTrash(int key);
+    void drawTrash();
+    // Drag & Drop auf unteres Panel und Papierkorb; true = Ereignis verbraucht
+    bool handleAttachDrop(QObject *obj, QEvent *event);
+    void dropOnAttach(const QDropEvent *event);
+    int  m_dragKey = -1;       // Frame, der gerade aus diesem Fenster gezogen wird
+    // Einfügestelle: vor bzw. hinter der Zelle m_dropCell
+    int  m_dropCell  = -1;     // -1 = keine Markierung
+    bool m_dropAfter = false;
+    bool m_trashHover = false;
+    int  updateDropMark(const QPoint &pos);
+    void clearDropMark();
+    // Bild auf die Maße des Hauptvideos skalieren; bei anderem Seitenverhältnis
+    // mittig mit aufgefülltem Rand
+    QPixmap fitToMain(const QPixmap &src) const;
+    QPixmap attachFrame(int key) const;
+    mutable QHash<int, QPixmap> m_attachScaled;   // gilt für die folgenden beiden Werte
+    mutable QSize               m_attachScaledSize;
+    mutable Label::PadFill      m_attachScaledFill = Label::PadFill::Auto;
     // Transparenz-Prüfung je Frame, gemerkt über QPixmap::cacheKey()
     mutable QHash<qint64, bool> m_alphaCache;
     int  m_delay      = 0;
@@ -80,6 +131,7 @@ private:
     QLabel         *m_attachLabel;   // unteres Panel für den VideoAnhang (inside grid page)
     QVBoxLayout    *m_gridColumn;    // Sprite-Sheet und VideoAnhang untereinander
     QLabel         *m_previewLabel;  // animated preview (inside grid page)
+    QLabel         *m_trashLabel;    // Papierkorb des VideoAnhangs unter der Vorschau
     QLabel         *m_labelLower;
     QLabel         *m_labelUpper;
     QLabel         *m_labelSort;
@@ -185,7 +237,12 @@ private:
     QSize    m_cellSize;       // Zellgröße des Export-Sheets (Einzelbild: proportional)
     struct Sliders { int first, last, step; };
     const Sliders getSliderValues() const;
-    // Alle Frames im Sliderbereich mit Schrittweite – unabhängig von der Auswahl
+    // Hauptvideo: alle Frames im Sliderbereich mit Schrittweite (ggf. mit
+    // PingPong-Kopien) – unabhängig von der Auswahl
+    QList<int> mainKeys() const;
+    // VideoAnhang: alle Frames, unabhängig von den Reglern
+    QList<int> attachKeys() const;
+    // Beide hintereinander
     QList<int> rangeKeys() const;
     // Davon nur die ausgewählten Frames – genau diese werden exportiert
     QList<int> selectedKeys() const;
@@ -193,24 +250,32 @@ private:
     QSize gridCellSize(const QList<int> &keys, const GridDims &g) const;
     // Sheet aus den angegebenen Frames; dimDisabled graut abgewählte Frames aus.
     // prepared erhält auf Wunsch die aufbereiteten Frames in derselben Reihenfolge.
-    QPixmap composeGrid(const QList<int> &keys, const GridDims &g, bool dimDisabled,
-                        QList<QPixmap> *prepared = nullptr) const;
+    QPixmap composeGrid(const QList<int> &keys, const GridDims &g, const QSize &cellSize,
+                        bool dimDisabled, QList<QPixmap> *prepared = nullptr) const;
     // Angezeigtes Grid im Frame Grabber: alle Frames des Bereichs. Klick auf ein
     // Einzelbild setzt die Bildposition, Strg+Klick schaltet es an bzw. ab
-    QPixmap          m_gridPixmap;
-    GridDims         m_displayGrid = {1,1};
-    QList<int>       m_displayKeys;
-    QRect            m_gridDrawRect;   // Lage des skalierten Grids im Label
-    QPixmap          m_gridScaled;     // skaliertes Grid ohne Rahmen
-    void fitGridPixmap();
-    // Reservierten Platz für einen Frame in das untere Panel zeichnen
+    struct GridPanel
+    {
+        QLabel    *label = nullptr;
+        QPixmap    pixmap;
+        GridDims   dims = {1,1};
+        QList<int> keys;
+        QRect      drawRect;   // Lage des skalierten Grids im Label
+        QPixmap    scaled;     // skaliertes Grid ohne Rahmen
+    };
+    GridPanel m_mainPanel;     // Hauptvideo
+    GridPanel m_attachPanel;   // VideoAnhang
+    // Panel zum Label, nullptr = keines
+    const GridPanel *gridPanel(const QObject *label) const;
+    void fitGridPixmap(GridPanel &panel);
+    // Leeres unteres Panel: Platz für einen Frame mit Hinweistext
     void drawAttachPlaceholder();
     // Rahmen um den aktuellen Frame auf das skalierte Grid zeichnen
-    void drawGridMarker();
+    void drawGridMarker(const GridPanel &panel);
     // Vorschau rechts neben dem Grid auf den aktuellen Frame setzen
     void updatePreview(int key);
     // Frame unter der Mausposition im Grid-Label, -1 = keiner
-    int  gridKeyAt(const QPoint &pos) const;
+    static int gridKeyAt(const GridPanel &panel, const QPoint &pos);
     // Linke Maustaste im Grid bzw. auf der Vorschau: Klick oder Drag & Drop
     bool handleGridMouse(QObject *obj, const QMouseEvent *me);
     QObject  *m_pressLabel = nullptr;   // Label mit gedrückter linker Taste
@@ -262,6 +327,7 @@ private:
     QPoint preparedOrigin(int index) const;
     // Radierstriche (Koordinaten des aufbereiteten Bildes) auf die Frames anwenden
     void applyErase(const Label::EraseMask &global, const QHash<int, Label::EraseMask> &perFrame);
+    void eraseAttachItem(int key, const Label::EraseMask &mask);
     // Enthält der Quellframe transparente Pixel? (Ergebnis wird gemerkt)
     bool frameHasTransparency(int index) const;
     // Quellframe mit Zuschnitt und Seitenverhältnis-Erweiterung

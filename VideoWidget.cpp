@@ -212,8 +212,12 @@ VideoWidget::VideoWidget(QWidget *parent)
     menuFx->addAction("Hintergrund wiederherstellen", this, [this]
                       {
                           m_bigMap = m_bigMapBackup;
+                          for (AttachItem &item : m_attachItems) item.image = item.original;
+                          m_attachScaled.clear();
                           logMessage(QString("Hintergrund wiederhergestellt (%1 Frames)")
-                                         .arg(m_bigMap.size()));
+                                         .arg(m_bigMap.size() + m_attachItems.size()));
+                          if (m_showingGrid) paintGrid();
+                          else               displayCurrent();
                       });
 
     QMenu *menuLog = new QMenu("Protokoll", bar);
@@ -268,10 +272,12 @@ VideoWidget::VideoWidget(QWidget *parent)
     m_attachLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     m_attachLabel->setMinimumHeight(120);
     m_attachLabel->setStyleSheet("background-color: #111;");
-    // Nimmt selbst noch nichts an, sonst ersetzt ein Video von hier das Hauptvideo
-    m_attachLabel->setAcceptDrops(true);
+    m_attachLabel->setAcceptDrops(true);   // siehe handleAttachDrop()
     m_attachLabel->installEventFilter(this);
     m_attachLabel->hide();
+    m_gridLabel->setMinimumHeight(120);
+    m_mainPanel.label   = m_gridLabel;
+    m_attachPanel.label = m_attachLabel;
 
     m_gridColumn = new QVBoxLayout;
     m_gridColumn->setSpacing(4);
@@ -287,7 +293,22 @@ VideoWidget::VideoWidget(QWidget *parent)
     m_previewLabel->installEventFilter(this);
 
     gridLayout->addLayout(m_gridColumn, 3);
-    gridLayout->addWidget(m_previewLabel, 1);
+    m_trashLabel = new QLabel(gridPage);
+    m_trashLabel->setAlignment(Qt::AlignCenter);
+    m_trashLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    m_trashLabel->setStyleSheet(m_previewLabel->styleSheet());
+    m_trashLabel->setMinimumWidth(m_previewLabel->minimumWidth());
+    m_trashLabel->setMaximumWidth(m_previewLabel->maximumWidth());
+    m_trashLabel->setFixedHeight(160);
+    m_trashLabel->setAcceptDrops(true);
+    m_trashLabel->installEventFilter(this);
+    m_trashLabel->hide();
+
+    QVBoxLayout *previewColumn = new QVBoxLayout;
+    previewColumn->setSpacing(4);
+    previewColumn->addWidget(m_previewLabel, 1);
+    previewColumn->addWidget(m_trashLabel);
+    gridLayout->addLayout(previewColumn, 1);
     m_stack->addWidget(gridPage);  // index 1
 
     mainLayout->addWidget(m_stack, 1);
@@ -347,6 +368,11 @@ VideoWidget::VideoWidget(QWidget *parent)
     // Vorschau des Wiederherstellens: Original vor "Hintergrund entfernen"/Radieren
     m_label->setOriginalProvider([this](int index, QPoint *origin)
                                  {
+                                     if (isAttachKey(index))
+                                     {
+                                         *origin = QPoint();
+                                         return fitToMain(m_attachItems.value(index).original);
+                                     }
                                      if (index < 0 || index >= m_bigMapBackup.size()) return QPixmap();
                                      *origin = preparedOrigin(index);
                                      return m_bigMapBackup[index];
@@ -415,7 +441,10 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
             }
         }
     }
-    if ((obj == m_gridLabel || obj == m_previewLabel)
+    const GridPanel *panel = gridPanel(obj);
+    if ((obj == m_attachLabel || obj == m_trashLabel) && handleAttachDrop(obj, event)) return true;
+    if (obj == m_trashLabel && event->type() == QEvent::Resize) drawTrash();
+    if ((panel || obj == m_previewLabel || obj == m_trashLabel)
         && (event->type() == QEvent::MouseButtonPress
             || event->type() == QEvent::MouseButtonDblClick
             || event->type() == QEvent::MouseMove
@@ -424,7 +453,7 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
     {
         return true;
     }
-    if ((obj == m_gridLabel || obj == m_attachLabel || obj == m_previewLabel)
+    if ((panel || obj == m_previewLabel)
         && event->type() == QEvent::MouseButtonRelease)
     {
         const QMouseEvent *me = static_cast<QMouseEvent*>(event);
@@ -432,22 +461,18 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
         {
             // Rechtsklick auf ein Einzelbild macht es vor dem Wechsel zur
             // aktuellen Bildposition – das Video zeigt dann genau dieses Bild
-            if (obj == m_gridLabel)
+            if (panel)
             {
-                const int key = gridKeyAt(me->position().toPoint());
+                const int key = gridKeyAt(*panel, me->position().toPoint());
                 if (key >= 0) m_playIndex = key;
             }
             toggleView();
             return true;
         }
     }
-    if (obj == m_gridLabel && event->type() == QEvent::Resize && m_showingGrid)
+    if (panel && event->type() == QEvent::Resize && m_showingGrid)
     {
-        fitGridPixmap();
-    }
-    if (obj == m_attachLabel && event->type() == QEvent::Resize && m_showingGrid)
-    {
-        drawAttachPlaceholder();
+        fitGridPixmap(panel == &m_mainPanel ? m_mainPanel : m_attachPanel);
     }
     return QMainWindow::eventFilter(obj, event);
 }
@@ -458,15 +483,17 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
 bool VideoWidget::handleGridMouse(QObject *obj, const QMouseEvent *me)
 {
     const QPoint pos = me->position().toPoint();
+    const GridPanel *panel = gridPanel(obj);
     if (me->type() == QEvent::MouseMove)
     {
         if (obj != m_pressLabel || !(me->buttons() & Qt::LeftButton)) return false;
         if ((pos - m_pressPos).manhattanLength() < QApplication::startDragDistance()) return true;
 
         m_pressLabel = nullptr;
-        if (obj == m_gridLabel) dragFrame(m_pressKey);
-        else if (m_paused)      dragFrame(m_sliderPreview >= 0 ? m_sliderPreview : m_playIndex);
-        else                    dragPreviewVideo();
+        if (panel)                    dragFrame(m_pressKey);
+        else if (obj == m_trashLabel) dragFrame(kTrashKey);
+        else if (m_paused)            dragFrame(m_sliderPreview >= 0 ? m_sliderPreview : m_playIndex);
+        else                          dragPreviewVideo();
         return true;
     }
     if (me->button() != Qt::LeftButton) return false;
@@ -475,17 +502,17 @@ bool VideoWidget::handleGridMouse(QObject *obj, const QMouseEvent *me)
     {
         m_pressLabel = obj;
         m_pressPos   = pos;
-        m_pressKey   = obj == m_gridLabel ? gridKeyAt(pos) : -1;
+        m_pressKey   = panel ? gridKeyAt(*panel, pos) : -1;
         return true;
     }
     if (obj != m_pressLabel) return true;   // Ziehen ist schon erledigt
     m_pressLabel = nullptr;
 
-    if (obj == m_previewLabel)
+    if (!panel)
     {
         endSliderPreview();
     }
-    else if (m_pressKey >= 0 && gridKeyAt(pos) == m_pressKey)
+    else if (m_pressKey >= 0 && gridKeyAt(*panel, pos) == m_pressKey)
     {
         if (me->modifiers() & Qt::ControlModifier)
         {
@@ -519,13 +546,27 @@ QString VideoWidget::sourceBaseName() const
 
 void VideoWidget::dragFrame(int key)
 {
-    const QPixmap frame = preparedFrame(key);
+    const QPixmap frame = key == kTrashKey ? fitToMain(m_trash.image) : preparedFrame(key);
     if (m_fillingMap || frame.isNull()) return;
 
     // Nummer wie am Bereichsregler; PingPong-Kopien tragen die ihres Originals
-    const QString name = sourceBaseName()
-                         + QString("_%1").arg(sourceIndex(key), 4, 10, QLatin1Char('0'));
+    // Frames des VideoAnhangs zählen nach ihrer Stelle im unteren Panel.
+    QString name = sourceBaseName();
+    if (key == kTrashKey)
+    {
+        name += "_papierkorb";
+    }
+    else
+    {
+        const bool attached = isAttachKey(key);
+        name += QString(attached ? "_anhang_%1" : "_%1")
+                    .arg(attached ? m_attachOrder.indexOf(key) : sourceIndex(key),
+                         4, 10, QLatin1Char('0'));
+    }
+    m_dragKey = key;   // für das Ablegen im eigenen Fenster
     const QString error = m_frameDrag.dragPng(this, frame, name);
+    m_dragKey = -1;
+    clearDropMark();
     if (!error.isEmpty()) logMessage("Ziehen fehlgeschlagen: " + error);
 }
 
@@ -637,7 +678,8 @@ void VideoWidget::reduceMinMax()
     m_playTimer.stop();
 
     // Aktuelle Position relativ zum neuen Bereich erhalten
-    m_playIndex = qBound(0, sourceIndex(m_playIndex) - lower, newCount - 1);
+    if (!isAttachKey(m_playIndex))
+        m_playIndex = qBound(0, sourceIndex(m_playIndex) - lower, newCount - 1);
 
     m_rangeSlider->blockSignals(true);
     m_sortSlider->blockSignals(true);
@@ -645,7 +687,7 @@ void VideoWidget::reduceMinMax()
     m_rangeSlider->setRange(0, newCount - 1);
     m_rangeSlider->setLowerValue(0);
     m_rangeSlider->setUpperValue(newCount - 1);
-    m_rangeSlider->setValue(m_playIndex);
+    m_rangeSlider->setValue(qMax(0, sourceIndex(m_playIndex)));
 
     const int maxSort = qMax(1, newCount / 2);
     const int newSort  = qBound(1, m_sortSlider->value(), maxSort);
@@ -759,28 +801,30 @@ int VideoWidget::nextActiveKey(int from, int dir) const
     return -1;
 }
 
-// Gleiche Spalte eine Zeile höher (dir = -1) bzw. tiefer (+1) im angezeigten
-// Grid, mit Umlauf. Ist dieser Frame abgewählt, geht es von dort aus zum
-// vorigen (hoch) bzw. nächsten (runter) ausgewählten Frame weiter.
+// Gleiche Spalte eine Zeile höher (dir = -1) bzw. tiefer (+1). Am Rand geht es
+// im anderen Panel weiter, ohne VideoAnhang mit Umlauf im selben. Ist dieser
+// Frame abgewählt, geht es von dort aus zum vorigen (hoch) bzw. nächsten
+// (runter) ausgewählten Frame weiter.
 int VideoWidget::rowTargetKey(int dir) const
 {
-    const int n    = m_displayKeys.size();
-    const int cols = qMax(1, m_displayGrid.cols);
-    const int pos  = m_displayKeys.indexOf(m_playIndex);
-    if (n == 0) return -1;
+    const GridPanel *panel = isAttachKey(m_playIndex) ? &m_attachPanel : &m_mainPanel;
+    const int pos = panel->keys.indexOf(m_playIndex);
     if (pos < 0) return nextActiveKey(m_playIndex, dir);
 
-    int target = pos + dir * cols;
-    if (target < 0)
+    int target = pos + dir * panel->dims.cols;
+    if (target < 0 || target >= panel->keys.size())
     {
-        // von oben in die letzte belegte Zeile derselben Spalte
-        target = pos + ((n - 1 - pos) / cols) * cols;
+        const int col = pos % panel->dims.cols;
+        if (panel == &m_attachPanel)              panel = &m_mainPanel;
+        else if (!m_attachPanel.keys.isEmpty())   panel = &m_attachPanel;
+        const int last = panel->keys.size() - 1;
+        if (last < 0) return nextActiveKey(m_playIndex, dir);
+        // runter: erste Zeile, hoch: letzte belegte Zeile derselben Spalte
+        const int cols = panel->dims.cols;
+        target = qMin(col, qMin(cols - 1, last));
+        if (dir < 0) target += ((last - target) / cols) * cols;
     }
-    else if (target >= n)
-    {
-        target = pos % cols;   // von unten zurück in die erste Zeile
-    }
-    const int key = m_displayKeys[target];
+    const int key = panel->keys[target];
     return frameEnabled(key) ? key : nextActiveKey(key, dir);
 }
 
@@ -821,7 +865,8 @@ void VideoWidget::keepPlayIndexInRange()
 {
     if (rangeKeys().contains(m_playIndex)) return;
     const int next = nextActiveKey(m_playIndex, +1);
-    if (next >= 0) m_playIndex = next;
+    if (next >= 0)                     m_playIndex = next;
+    else if (isAttachKey(m_playIndex)) m_playIndex = m_rangeSlider->lowerValue();
 }
 
 // Aktuellen Frame anzeigen: im Video das Bild, im Grid Vorschau und Rahmen
@@ -832,7 +877,15 @@ void VideoWidget::displayCurrent()
     if (m_showingGrid)
     {
         updatePreview(m_playIndex);
-        drawGridMarker();
+        drawGridMarker(m_mainPanel);
+        drawGridMarker(m_attachPanel);
+        return;
+    }
+    if (isAttachKey(m_playIndex))
+    {
+        // Der Regler gehört zum Hauptvideo und bleibt solange stehen
+        m_label->setImage(preparedFrame(m_playIndex), m_playIndex, m_bigMap.size(), m_delay);
+        m_label->update();
         return;
     }
     // Label und Slider kennen nur die Quellframes (PingPong-Kopien → Original)
@@ -855,7 +908,7 @@ void VideoWidget::playTick()
 
 // ─── Grid composing ─────────────────────────────────────────────────────────
 
-QList<int> VideoWidget::rangeKeys() const
+QList<int> VideoWidget::mainKeys() const
 {
     const auto sliders = getSliderValues();
     const int step = qMax(1, sliders.step);
@@ -876,6 +929,16 @@ QList<int> VideoWidget::rangeKeys() const
     return keys;
 }
 
+QList<int> VideoWidget::attachKeys() const
+{
+    return m_videoAttach ? m_attachOrder : QList<int>();
+}
+
+QList<int> VideoWidget::rangeKeys() const
+{
+    return mainKeys() + attachKeys();
+}
+
 QList<int> VideoWidget::selectedKeys() const
 {
     QList<int> keys = rangeKeys();
@@ -885,6 +948,11 @@ QList<int> VideoWidget::selectedKeys() const
 
 bool VideoWidget::frameEnabled(int index) const
 {
+    if (isAttachKey(index))
+    {
+        const auto it = m_attachItems.constFind(index);
+        return it == m_attachItems.constEnd() || it->enabled;
+    }
     const int n = m_bigMap.size();
     if (index >= n)
     {
@@ -896,6 +964,7 @@ bool VideoWidget::frameEnabled(int index) const
 
 int VideoWidget::sourceIndex(int key) const
 {
+    if (isAttachKey(key)) return -1;
     const int n = m_bigMap.size();
     return key >= n ? key - n : key;
 }
@@ -917,8 +986,129 @@ void VideoWidget::setVideoAttach(bool on)
 {
     m_videoAttach = on;
     m_attachLabel->setVisible(on);
+    m_trashLabel->setVisible(on);
     logMessage(on ? "VideoAnhang an" : "VideoAnhang aus");
-    if (m_showingGrid) paintGrid();
+    refreshAttachment();
+}
+
+void VideoWidget::stopAttachExtractor()
+{
+    if (!m_attachExtractor) return;
+    m_attachExtractor->cancel();
+    m_attachExtractor->deleteLater();
+    m_attachExtractor = nullptr;
+}
+
+// Nach jeder Änderung am unteren Panel
+void VideoWidget::refreshAttachment()
+{
+    if (m_bigMap.isEmpty()) return;
+    keepPlayIndexInRange();
+    if (m_showingGrid)
+    {
+        paintGrid();
+        return;
+    }
+    displayCurrent();
+    updateTitle();
+}
+
+void VideoWidget::loadAttachment(const QString &path)
+{
+    stopAttachExtractor();
+    m_attachExtractor = new FrameExtractor("ffmpeg", this);
+    connect(m_attachExtractor, &FrameExtractor::finished, this,
+            [this](const QVector<QPixmap> &frames, int)
+            {
+                stopAttachExtractor();
+                m_attachItems.clear();
+                m_attachOrder.clear();
+                m_attachScaled.clear();
+                QList<AttachItem> items;
+                for (const QPixmap &frame : frames) items << AttachItem{frame, frame};
+                logMessage(QString("VideoAnhang geladen: %1 Frames").arg(frames.size()));
+                insertAttachItems(0, items);
+            });
+    connect(m_attachExtractor, &FrameExtractor::error, this, [this](const QString &msg)
+            {
+                stopAttachExtractor();
+                refreshAttachment();
+                logMessage("VideoAnhang nicht geladen: " + msg);
+                QMessageBox::warning(this, "VideoAnhang", msg);
+            });
+    refreshAttachment();   // "wird geladen"
+    m_attachExtractor->extract(path);
+}
+
+void VideoWidget::insertAttachItems(int pos, const QList<AttachItem> &items)
+{
+    pos = qBound(0, pos, int(m_attachOrder.size()));
+    for (const AttachItem &item : items)
+    {
+        const int key = m_nextAttachKey++;
+        m_attachItems.insert(key, item);
+        m_attachOrder.insert(pos++, key);
+    }
+    refreshAttachment();
+}
+
+// pos zählt in der bisherigen Reihenfolge
+void VideoWidget::moveAttachItem(int key, int pos)
+{
+    const int from = m_attachOrder.indexOf(key);
+    if (from < 0) return;
+    if (pos > from) --pos;
+    m_attachOrder.move(from, qBound(0, pos, int(m_attachOrder.size()) - 1));
+    refreshAttachment();
+}
+
+void VideoWidget::moveToTrash(int key)
+{
+    if (!m_attachItems.contains(key)) return;
+    if (m_playIndex == key)
+    {
+        const int next = nextActiveKey(key, +1);
+        if (next >= 0) m_playIndex = next;
+    }
+    m_trash = m_attachItems.take(key);
+    m_attachOrder.removeOne(key);
+    m_attachScaled.remove(key);
+    drawTrash();
+    refreshAttachment();
+}
+
+QPixmap VideoWidget::fitToMain(const QPixmap &src) const
+{
+    const QSize target = preparedFrameSize(0);
+    if (src.isNull() || target.isEmpty() || src.size() == target) return src;
+
+    QImage img = src.toImage();
+    const QSize fitted = src.size().scaled(target, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+    // Rundungsreste sollen keinen Rand von einem Pixel ergeben
+    const bool sameRatio = target.width()  - fitted.width()  <= 1
+                        && target.height() - fitted.height() <= 1;
+    const bool transparentFill = m_label->padFill() == Label::PadFill::Transparent
+        || (m_label->padFill() == Label::PadFill::Auto && hasTransparency(img));
+    img = img.scaled(sameRatio ? target : fitted, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (!sameRatio) img = padCentered(img, target, transparentFill);
+    return QPixmap::fromImage(img);
+}
+
+QPixmap VideoWidget::attachFrame(int key) const
+{
+    const auto item = m_attachItems.constFind(key);
+    if (item == m_attachItems.constEnd()) return QPixmap();
+
+    const QSize target = preparedFrameSize(0);
+    if (m_attachScaledSize != target || m_attachScaledFill != m_label->padFill())
+    {
+        m_attachScaled.clear();
+        m_attachScaledSize = target;
+        m_attachScaledFill = m_label->padFill();
+    }
+    const auto it = m_attachScaled.constFind(key);
+    if (it != m_attachScaled.constEnd()) return *it;
+    return *m_attachScaled.insert(key, fitToMain(item->image));
 }
 
 QSize VideoWidget::gridCellSize(const QList<int> &keys, const GridDims &g) const
@@ -937,10 +1127,10 @@ QSize VideoWidget::gridCellSize(const QList<int> &keys, const GridDims &g) const
     return QSize(m_resolution / g.cols, m_resolution / g.rows);
 }
 
-QPixmap VideoWidget::composeGrid(const QList<int> &keys, const GridDims &g, bool dimDisabled,
+QPixmap VideoWidget::composeGrid(const QList<int> &keys, const GridDims &g,
+                                 const QSize &cellSize, bool dimDisabled,
                                  QList<QPixmap> *prepared) const
 {
-    const QSize cellSize = gridCellSize(keys, g);
     const int cellW = cellSize.width();
     const int cellH = cellSize.height();
 
@@ -978,16 +1168,36 @@ void VideoWidget::paintGrid()
 
     // Angezeigt werden alle Frames des Bereichs, damit sich abgewählte Frames
     // per Strg+Klick wieder aufnehmen lassen
-    m_displayKeys = rangeKeys();
-    m_displayGrid = findOptimalGrid(m_displayKeys.size());
-    QList<QPixmap> prepared;
-    m_gridPixmap = composeGrid(m_displayKeys, m_displayGrid, true, &prepared);
+    m_mainPanel.keys   = mainKeys();
+    m_mainPanel.dims   = findOptimalGrid(m_mainPanel.keys.size());
+    m_attachPanel.keys = attachKeys();
+    // Unten möglichst dasselbe Spaltenraster wie oben, damit die Bilder gleich
+    // groß sind; ein viel längerer Anhang bekommt mehr Spalten
+    const int attached = m_attachPanel.keys.size();
+    const int cols     = qMax(m_mainPanel.dims.cols, findOptimalGrid(attached).cols);
+    m_attachPanel.dims = {cols, qMax(1, (attached + cols - 1) / cols)};
 
-    // Aufbereitete Frames für die Vorschau merken
     m_previewFrames.clear();
-    for (int i = 0; i < m_displayKeys.size(); ++i)
+    const auto compose = [this](GridPanel &panel, const QSize &cell)
     {
-        m_previewFrames.insert(m_displayKeys[i], prepared[i]);
+        // Aufbereitete Frames für die Vorschau merken
+        QList<QPixmap> prepared;
+        panel.pixmap = composeGrid(panel.keys, panel.dims, cell, true, &prepared);
+        for (int i = 0; i < panel.keys.size(); ++i)
+        {
+            m_previewFrames.insert(panel.keys[i], prepared[i]);
+        }
+    };
+    const QSize cell = gridCellSize(m_mainPanel.keys, m_mainPanel.dims);
+    compose(m_mainPanel, cell);
+    if (attached > 0)
+    {
+        const int width = qMax(1, m_resolution / cols);
+        compose(m_attachPanel, QSize(width, qMax(1, width * cell.height() / cell.width())));
+    }
+    else
+    {
+        m_attachPanel.pixmap = QPixmap();
     }
     const QList<int> sel = selectedKeys();
     m_grid     = findOptimalGrid(sel.size());
@@ -996,43 +1206,141 @@ void VideoWidget::paintGrid()
     const double cellAspect = static_cast<double>(m_grid.rows) / m_grid.cols;
     setWindowTitle(
         QString("Frame Grabber  —  %1×%2  |  %3 von %4 frames  |  Stretch %5×  |  Verschnitt %6")
-            .arg(m_grid.cols).arg(m_grid.rows).arg(sel.size()).arg(m_displayKeys.size())
+            .arg(m_grid.cols).arg(m_grid.rows).arg(sel.size()).arg(m_mainPanel.keys.size() + attached)
             .arg(QString::number(cellAspect, 'f', 2))
             .arg(m_grid.cols * m_grid.rows - sel.size()));
 
-    // Das untere Panel ist mindestens so hoch wie eine Zeile des oberen Grids
-    m_gridColumn->setStretch(0, m_displayGrid.rows);
-    m_gridColumn->setStretch(1, 1);
-    drawAttachPlaceholder();
+    // Höhe nach Zeilen aufteilen, unten ist mindestens eine Zeile reserviert
+    m_gridColumn->setStretch(0, m_mainPanel.dims.rows);
+    m_gridColumn->setStretch(1, m_attachPanel.dims.rows);
 
     m_sliderPreview = -1;
-    fitGridPixmap();
+    fitGridPixmap(m_mainPanel);
+    fitGridPixmap(m_attachPanel);
+    if (m_videoAttach) drawTrash();   // Maße des Hauptvideos können sich geändert haben
     updatePreview(m_playIndex);
 }
 
-// Grid in das Label einpassen und seine Lage für die Klick-Auswertung merken
-void VideoWidget::fitGridPixmap()
+const VideoWidget::GridPanel *VideoWidget::gridPanel(const QObject *label) const
 {
-    if (m_gridPixmap.isNull())
+    if (label == m_gridLabel)   return &m_mainPanel;
+    if (label == m_attachLabel) return &m_attachPanel;
+    return nullptr;
+}
+
+// Grid in das Label einpassen und seine Lage für die Klick-Auswertung merken
+void VideoWidget::fitGridPixmap(GridPanel &panel)
+{
+    if (panel.pixmap.isNull())
     {
-        m_gridScaled   = QPixmap();
-        m_gridDrawRect = QRect();
+        panel.scaled   = QPixmap();
+        panel.drawRect = QRect();
+        if (&panel == &m_attachPanel) drawAttachPlaceholder();
         return;
     }
 
-    m_gridScaled = m_gridPixmap.scaled(
-        m_gridLabel->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    panel.scaled = panel.pixmap.scaled(
+        panel.label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
 
     // QLabel zentriert die Pixmap (AlignCenter)
-    const int x0 = (m_gridLabel->width()  - m_gridScaled.width())  / 2;
-    const int y0 = (m_gridLabel->height() - m_gridScaled.height()) / 2;
-    m_gridDrawRect = QRect(QPoint(x0, y0), m_gridScaled.size());
-    drawGridMarker();
+    const int x0 = (panel.label->width()  - panel.scaled.width())  / 2;
+    const int y0 = (panel.label->height() - panel.scaled.height()) / 2;
+    panel.drawRect = QRect(QPoint(x0, y0), panel.scaled.size());
+    drawGridMarker(panel);
+}
+
+namespace
+{
+const QColor kDropColor(61, 174, 233);   // Einfügestelle und Ziel beim Ziehen
+}
+
+void VideoWidget::drawTrash()
+{
+    const QSize size = m_trashLabel->size();
+    const qreal dpr  = m_trashLabel->devicePixelRatioF();
+    QPixmap pixmap(size * dpr);
+    pixmap.setDevicePixelRatio(dpr);
+    pixmap.fill(Qt::transparent);
+    QPainter p(&pixmap);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+
+    // Leer: großer Papierkorb. Sonst das Bild und daneben ein kleiner Papierkorb
+    constexpr int kMargin = 10;
+    const QRect area = QRect(QPoint(), size).adjusted(kMargin, kMargin, -kMargin, -kMargin);
+    QRectF bin(0, 0, 56, 72);
+    bin.moveCenter(area.center());
+    if (!m_trash.image.isNull())
+    {
+        bin = QRectF(area.right() - 28, area.bottom() - 36, 28, 36);
+        const QPixmap image = fitToMain(m_trash.image);
+        QRect frame(QPoint(), image.size().scaled(area.size() - QSize(36, 0), Qt::KeepAspectRatio));
+        frame.moveCenter(QPoint(area.left() + (area.width() - 36) / 2, area.center().y()));
+        p.drawPixmap(frame, image);
+    }
+
+    const auto at = [&bin](qreal x, qreal y)
+    {
+        return QPointF(bin.left() + x * bin.width(), bin.top() + y * bin.height());
+    };
+    p.setPen(QPen(m_trashHover ? kDropColor : QColor(0xb0, 0xb0, 0xb0), bin.width() / 14,
+                  Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPolyline(QPolygonF({at(0.12, 0.2), at(0.2, 1), at(0.8, 1), at(0.88, 0.2)}));
+    p.drawLine(at(0, 0.2), at(1, 0.2));
+    p.drawPolyline(QPolygonF({at(0.35, 0.2), at(0.35, 0.05), at(0.65, 0.05), at(0.65, 0.2)}));
+    p.drawLine(at(0.38, 0.38), at(0.41, 0.82));
+    p.drawLine(at(0.62, 0.38), at(0.59, 0.82));
+    p.end();
+    m_trashLabel->setPixmap(pixmap);
+}
+
+// Einfügestelle zur Mausposition merken und anzeigen; Rückgabe: Index
+int VideoWidget::updateDropMark(const QPoint &pos)
+{
+    const GridPanel &panel = m_attachPanel;
+    const int n = panel.keys.size();
+    int  cell  = 0;
+    bool after = false;
+    if (n > 0 && !panel.drawRect.isEmpty())
+    {
+        const QRect &r = panel.drawRect;
+        const int half = qBound(0, pos.x() - r.left(), r.width() - 1)
+                         * panel.dims.cols * 2 / r.width();
+        const int row  = qBound(0, pos.y() - r.top(), r.height() - 1)
+                         * panel.dims.rows / r.height();
+        cell  = row * panel.dims.cols + half / 2;
+        after = half % 2;
+        if (cell >= n)   // leere Zellen am Ende
+        {
+            cell  = n - 1;
+            after = true;
+        }
+    }
+    if (cell != m_dropCell || after != m_dropAfter)
+    {
+        m_dropCell  = cell;
+        m_dropAfter = after;
+        fitGridPixmap(m_attachPanel);
+    }
+    return cell + (after ? 1 : 0);
+}
+
+void VideoWidget::clearDropMark()
+{
+    if (m_dropCell >= 0)
+    {
+        m_dropCell = -1;
+        fitGridPixmap(m_attachPanel);
+    }
+    if (m_trashHover)
+    {
+        m_trashHover = false;
+        drawTrash();
+    }
 }
 
 void VideoWidget::drawAttachPlaceholder()
 {
-    if (!m_videoAttach || m_bigMap.isEmpty()) return;
+    if (!m_videoAttach || m_bigMap.isEmpty() || !m_attachOrder.isEmpty()) return;
 
     // Gleiches Seitenverhältnis wie die Einzelbilder darüber
     constexpr int kMargin = 8;
@@ -1048,36 +1356,59 @@ void VideoWidget::drawAttachPlaceholder()
     QPainter p(&pixmap);
     QRect frame(QPoint(), cell);
     frame.moveCenter(QRect(QPoint(), panel).center());
-    p.setPen(QPen(QColor(0x88, 0x88, 0x88), 2, Qt::DashLine));
+    p.setPen(QPen(m_dropCell >= 0 ? kDropColor : QColor(0x88, 0x88, 0x88), 2, Qt::DashLine));
     p.drawRect(frame);
     p.setPen(QColor(0xb0, 0xb0, 0xb0));
-    p.drawText(frame.adjusted(4, 4, -4, -4), Qt::AlignCenter | Qt::TextWordWrap, "VideoAnhang\n(noch leer)");
+    p.drawText(frame.adjusted(4, 4, -4, -4), Qt::AlignCenter | Qt::TextWordWrap,
+               m_attachExtractor ? "Video wird geladen …" : "Video, GIF oder Bilder hierher ziehen");
     m_attachLabel->setPixmap(pixmap);
 }
 
 // Aktuellen Frame im Grid farbig umrahmen. Der Rahmen kommt erst auf die
 // skalierte Pixmap, damit er unabhängig von der Größe gleich dick ist.
-void VideoWidget::drawGridMarker()
+void VideoWidget::drawGridMarker(const GridPanel &panel)
 {
-    if (m_gridScaled.isNull()) return;
+    if (panel.scaled.isNull()) return;
 
-    QPixmap marked = m_gridScaled;
-    const int shown = m_displayKeys.indexOf(m_playIndex);
+    QPixmap marked = panel.scaled;
+    const int shown = panel.keys.indexOf(m_playIndex);
     if (shown >= 0)
     {
-        const int col = shown % m_displayGrid.cols;
-        const int row = shown / m_displayGrid.cols;
-        const int x1  = col       * marked.width()  / m_displayGrid.cols;
-        const int x2  = (col + 1) * marked.width()  / m_displayGrid.cols;
-        const int y1  = row       * marked.height() / m_displayGrid.rows;
-        const int y2  = (row + 1) * marked.height() / m_displayGrid.rows;
+        const int col = shown % panel.dims.cols;
+        const int row = shown / panel.dims.cols;
+        const int x1  = col       * marked.width()  / panel.dims.cols;
+        const int x2  = (col + 1) * marked.width()  / panel.dims.cols;
+        const int y1  = row       * marked.height() / panel.dims.rows;
+        const int y2  = (row + 1) * marked.height() / panel.dims.rows;
         constexpr int kPen = 3;
         QPainter p(&marked);
         p.setPen(QPen(QColor(255, 160, 0), kPen, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin));
         p.drawRect(QRect(x1, y1, x2 - x1, y2 - y1)
                        .adjusted(kPen / 2, kPen / 2, -(kPen + 1) / 2, -(kPen + 1) / 2));
     }
-    m_gridLabel->setPixmap(marked);
+    if (&panel == &m_attachPanel)
+    {
+        QPainter p(&marked);
+        if (m_dropCell >= 0)
+        {
+            // Balken an der Einfügestelle
+            constexpr int kBar = 6;
+            const int col = m_dropCell % panel.dims.cols + (m_dropAfter ? 1 : 0);
+            const int row = m_dropCell / panel.dims.cols;
+            const int x   = qBound(0, col * marked.width() / panel.dims.cols - kBar / 2,
+                                   marked.width() - kBar);
+            const int y1  = row       * marked.height() / panel.dims.rows;
+            const int y2  = (row + 1) * marked.height() / panel.dims.rows;
+            p.fillRect(QRect(x, y1, kBar, y2 - y1), kDropColor);
+        }
+        if (m_attachExtractor)
+        {
+            p.fillRect(marked.rect(), QColor(0, 0, 0, 170));
+            p.setPen(Qt::white);
+            p.drawText(marked.rect(), Qt::AlignCenter, "Video wird geladen …");
+        }
+    }
+    panel.label->setPixmap(marked);
 }
 
 // Vorschau eines Frames in der Zellgröße des Export-Sheets
@@ -1105,24 +1436,33 @@ void VideoWidget::updatePreview(int key)
         m_previewLabel->size(), Qt::KeepAspectRatio, Qt::FastTransformation));
 }
 
-int VideoWidget::gridKeyAt(const QPoint &pos) const
+int VideoWidget::gridKeyAt(const GridPanel &panel, const QPoint &pos)
 {
-    if (!m_gridDrawRect.contains(pos) || m_displayKeys.isEmpty()) return -1;
+    if (!panel.drawRect.contains(pos) || panel.keys.isEmpty()) return -1;
 
-    const QPoint rel = pos - m_gridDrawRect.topLeft();
-    const int col = rel.x() * m_displayGrid.cols / m_gridDrawRect.width();
-    const int row = rel.y() * m_displayGrid.rows / m_gridDrawRect.height();
-    const int i   = row * m_displayGrid.cols + col;
-    return (i >= 0 && i < m_displayKeys.size()) ? m_displayKeys[i] : -1;   // leere Zellen am Ende
+    const QPoint rel = pos - panel.drawRect.topLeft();
+    const int col = rel.x() * panel.dims.cols / panel.drawRect.width();
+    const int row = rel.y() * panel.dims.rows / panel.drawRect.height();
+    const int i   = row * panel.dims.cols + col;
+    return (i >= 0 && i < panel.keys.size()) ? panel.keys[i] : -1;   // leere Zellen am Ende
 }
 
 void VideoWidget::setFrameEnabled(int index, bool on)
 {
-    const int n = m_bigMap.size();
-    QVector<bool> &flags = index >= n ? m_pingEnabled : m_frameEnabled;
-    const int i = index >= n ? index - n : index;
-    if (i < 0 || i >= flags.size() || flags[i] == on) return;
-    flags[i] = on;
+    if (isAttachKey(index))
+    {
+        const auto it = m_attachItems.find(index);
+        if (it == m_attachItems.end() || it->enabled == on) return;
+        it->enabled = on;
+    }
+    else
+    {
+        const int n = m_bigMap.size();
+        QVector<bool> &flags = index >= n ? m_pingEnabled : m_frameEnabled;
+        const int i = index >= n ? index - n : index;
+        if (i < 0 || i >= flags.size() || flags[i] == on) return;
+        flags[i] = on;
+    }
     // Grid, Vorschau und Wiedergabe greifen sofort auf die neue Auswahl zu
     if (m_showingGrid) paintGrid();
     else               updateTitle();
@@ -1213,8 +1553,15 @@ void VideoWidget::speedValueChanged(int value)
 
 void VideoWidget::dragEnterEvent(QDragEnterEvent *event)
 {
-    // Eigene Frames nicht wieder annehmen, sonst ersetzen sie das geladene Video
-    if (event->source())
+    // Eigene Frames nicht wieder annehmen, sonst ersetzen sie das geladene Video.
+    // Was unteres Panel und Papierkorb ablehnen, reicht Qt hierher weiter – auch
+    // das nicht.
+    const auto over = [this, event](const QLabel *label)
+    {
+        return label->isVisible()
+               && label->rect().contains(label->mapFrom(this, event->position().toPoint()));
+    };
+    if (event->source() || over(m_attachLabel) || over(m_trashLabel))
     {
         event->ignore();
         return;
@@ -1225,7 +1572,155 @@ void VideoWidget::dragEnterEvent(QDragEnterEvent *event)
 
 void VideoWidget::dropEvent(QDropEvent *event)
 {
-    auto &m=*event->mimeData();
+    doDropEvent(droppedPath(*event->mimeData()));
+}
+
+// Unteres Panel: Videos ersetzen den Inhalt, Bilder und Frames aus dem oberen
+// Panel oder dem Papierkorb kommen an der Mausposition dazu, eigene Frames
+// werden verschoben. Der Papierkorb nimmt nur Frames des unteren Panels.
+bool VideoWidget::handleAttachDrop(QObject *obj, QEvent *event)
+{
+    switch (event->type())
+    {
+    case QEvent::DragEnter:
+    case QEvent::DragMove:
+    {
+        auto *drag = static_cast<QDropEvent *>(event);
+        const QMimeData *mime = drag->mimeData();
+        const bool trash = obj == m_trashLabel;
+        const bool ok = !m_bigMap.isEmpty()
+            && (trash            ? isAttachKey(m_dragKey)
+                : drag->source() ? m_dragKey >= 0
+                                 : mime->hasUrls() || mime->hasImage());
+        if (!ok)
+        {
+            drag->ignore();
+            return true;
+        }
+        drag->acceptProposedAction();
+        if (!trash)
+        {
+            updateDropMark(drag->position().toPoint());
+        }
+        else if (!m_trashHover)
+        {
+            m_trashHover = true;
+            drawTrash();
+        }
+        return true;
+    }
+    case QEvent::DragLeave:
+        clearDropMark();
+        return true;
+    case QEvent::Drop:
+    {
+        auto *drop = static_cast<QDropEvent *>(event);
+        drop->acceptProposedAction();
+        if (obj == m_trashLabel) moveToTrash(m_dragKey);
+        else                     dropOnAttach(drop);
+        clearDropMark();
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+void VideoWidget::dropOnAttach(const QDropEvent *event)
+{
+    const int pos = updateDropMark(event->position().toPoint());
+    if (event->source())
+    {
+        if (isAttachKey(m_dragKey))
+        {
+            moveAttachItem(m_dragKey, pos);
+        }
+        else if (m_dragKey == kTrashKey)
+        {
+            insertAttachItems(pos, {m_trash});
+        }
+        else
+        {
+            // Eigenständige Kopie im aktuellen Zustand, mit Zuschnitt
+            const QPixmap frame = preparedFrame(m_dragKey);
+            insertAttachItems(pos, {AttachItem{frame, frame}});
+        }
+        return;
+    }
+
+    const QMimeData &mime = *event->mimeData();
+    QStringList images;
+    QList<AttachItem> items;
+    if (mime.hasUrls() && mime.urls().first().isLocalFile())
+    {
+        const QString first = mime.urls().first().toLocalFile();
+        if (!isImageFile(first))
+        {
+            loadAttachment(first);
+            return;
+        }
+        for (const QUrl &url : mime.urls())
+        {
+            if (isImageFile(url.toLocalFile())) images << url.toLocalFile();
+        }
+    }
+    else
+    {
+        const QString path = mime.hasUrls() ? droppedPath(mime).split(",").first() : QString();
+        if (!path.isEmpty() && !isImageFile(path))
+        {
+            loadAttachment(path);
+            return;
+        }
+        if (!path.isEmpty())
+        {
+            images << path;
+        }
+        else if (const QPixmap px = QPixmap::fromImage(qvariant_cast<QImage>(mime.imageData()));
+                 !px.isNull())
+        {
+            items << AttachItem{px, px};
+        }
+    }
+    for (const QString &path : std::as_const(images))
+    {
+        const QPixmap px = loadImage(path);
+        if (px.isNull()) logMessage("VideoAnhang: Bild nicht lesbar: " + path);
+        else             items << AttachItem{px, px};
+    }
+    if (items.isEmpty()) logMessage("VideoAnhang: kein Video oder Bild gefunden");
+    else                 insertAttachItems(pos, items);
+}
+
+QPixmap VideoWidget::loadImage(const QString &path)
+{
+    QPixmap px;
+    if (!path.startsWith("http", Qt::CaseInsensitive))
+    {
+        px.load(path);
+        return px;
+    }
+    QNetworkAccessManager nam;
+    QNetworkReply *reply = nam.get(QNetworkRequest(QUrl(path)));
+    QEventLoop loop;
+    connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    loop.exec();
+    if (reply->error() == QNetworkReply::NoError)
+    {
+        px.loadFromData(reply->readAll());
+    }
+    reply->deleteLater();
+    return px;
+}
+
+bool VideoWidget::isImageFile(const QString &path)
+{
+    static const QStringList imageExts = {"png","jpg","jpeg","bmp","tif","tiff","webp"};
+    return imageExts.contains(QFileInfo(path).suffix().toLower());
+}
+
+QString VideoWidget::droppedPath(const QMimeData &m)
+{
     QString lastWebsite;
     QUrl url;
     if(m.hasHtml())
@@ -1237,8 +1732,7 @@ void VideoWidget::dropEvent(QDropEvent *event)
         url = m.urls().first();
         if(url.isLocalFile())
         {
-            doDropEvent(url.toLocalFile());
-            return;
+            return url.toLocalFile();
         }
         lastWebsite = url.toString(QUrl::RemoveQuery | QUrl::RemoveFragment);
         // QRegularExpression re(R"(\.(mp4|gif|webm|png|jpg|jpeg|bmp|tif|tiff|webp)$)",
@@ -1265,12 +1759,11 @@ void VideoWidget::dropEvent(QDropEvent *event)
         {
             if(lastWebsite.isEmpty())
             {
-                doDropEvent(match.captured(0));
+                return match.captured(0);
             } else
             {
-                doDropEvent(match.captured(0)+","+lastWebsite);
+                return match.captured(0)+","+lastWebsite;
             }
-            return;
         } else
         {
             // kein Link in HTML gefunden, versuchen, den html direkt von der url zu lesen
@@ -1300,13 +1793,14 @@ void VideoWidget::dropEvent(QDropEvent *event)
         {
             if(lastWebsite.isEmpty())
             {
-                doDropEvent(match.captured(0));
+                return match.captured(0);
             } else
             {
-                doDropEvent(match.captured(0)+","+lastWebsite);
+                return match.captured(0)+","+lastWebsite;
             }
         }
     }
+    return QString();
 }
 
 void VideoWidget::doDropEvent(const QString &pathAndUrl)
@@ -1349,35 +1843,13 @@ void VideoWidget::doDropEvent(const QString &pathAndUrl)
     m_labelSpeed->setText("– ms");
     setWindowTitle("VideoConverter — extrahiere Frames …");
 
-    static const QStringList imageExts = {"png","jpg","jpeg","bmp","tif","tiff","webp"};
-    const QString ext = QFileInfo(path).suffix().toLower();
-
-    if (imageExts.contains(ext))
+    if (isImageFile(path))
     {
         // Einzelbild → sofort laden
         addToHistory(pathAndUrl);
         setLoadingFile("");
 
-        QPixmap px;
-        if (path.startsWith("http", Qt::CaseInsensitive))
-        {
-            // via http request direkt lesen und nach px ablegen
-            QNetworkAccessManager nam;
-            QNetworkRequest request{QUrl(path)};
-            QNetworkReply *reply = nam.get(request);
-            QEventLoop loop;
-            connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-            loop.exec();
-            if (reply->error() == QNetworkReply::NoError)
-            {
-                px.loadFromData(reply->readAll());
-            }
-            reply->deleteLater();
-        }
-        else
-        {
-            px.load(path);
-        }
+        const QPixmap px = loadImage(path);
         if (px.isNull()) return;
 
         // Sprite-Sheet aus einem frueheren Export? Dann wieder in Frames zerlegen.
@@ -1585,7 +2057,11 @@ void VideoWidget::startBgRemoval()
     {
         // Pausiert: nur das aktuell angezeigte Bild bearbeiten
         const int src = sourceIndex(m_playIndex);
-        if (src >= 0 && src < m_bigMap.size())
+        if (m_attachItems.contains(m_playIndex))
+        {
+            toProcess[m_playIndex] = m_attachItems[m_playIndex].image;
+        }
+        else if (src >= 0 && src < m_bigMap.size())
         {
             toProcess[src] = m_bigMap[src];
         }
@@ -1601,6 +2077,7 @@ void VideoWidget::startBgRemoval()
                 toProcess[i] = m_bigMap[i];
             }
         }
+        for (int key : attachKeys()) toProcess[key] = m_attachItems[key].image;
     }
     if (toProcess.isEmpty()) return;
 
@@ -1624,15 +2101,30 @@ void VideoWidget::startBgRemoval()
     const QString model = checkedModel ? checkedModel->text() : "ZhengPeng7/BiRefNet";
     const QAction *checkedNode = m_nodeGroup->checkedAction();
     const QString nodeType = checkedNode ? checkedNode->text() : "BiRefNet_Hugo";
-    logMessage(QString("Hintergrund entfernen: Modell %1 (%2), Frames %3")
-                   .arg(model, nodeType, frameListText(toProcess.keys())));
+    QList<int> frames = toProcess.keys();
+    const int attached = frames.removeIf([](int key) { return isAttachKey(key); });
+    logMessage(QString("Hintergrund entfernen: Modell %1 (%2), Frames %3%4")
+                   .arg(model, nodeType, frameListText(frames),
+                        attached > 0 ? QString(", VideoAnhang: %1 Bilder").arg(attached)
+                                     : QString()));
     m_bgRemover->process(toProcess, model, nodeType);
 }
 
 void VideoWidget::onBgFrameReady(int index, QPixmap result)
 {
-    if (index < 0 || index >= m_bigMap.size()) return;
-    m_bigMap[index] = result;
+    if (isAttachKey(index))
+    {
+        // Inzwischen gelöschte oder ersetzte Frames gibt es hier nicht mehr
+        const auto it = m_attachItems.find(index);
+        if (it == m_attachItems.end()) return;
+        it->image = result;
+        m_attachScaled.remove(index);
+    }
+    else
+    {
+        if (index < 0 || index >= m_bigMap.size()) return;
+        m_bigMap[index] = result;
+    }
     // Show current frame live if it's visible
     if (!m_showingGrid && m_label->currentIndex() == index)
     {
@@ -2175,7 +2667,7 @@ QSize VideoWidget::resolveSpriteFrameSize(const QPixmap &sheet, const SpriteInfo
 QSize VideoWidget::sourceFrameSize() const
 {
     // erster ausgewählter Frame, sonst Anfang des Bereichs
-    const QList<int> keys = selectedKeys();
+    const QList<int> keys = selectedKeys();   // VideoAnhang hat dieselben Maße
     return preparedFrameSize(keys.isEmpty() ? getSliderValues().first : keys.first());
 }
 
@@ -2316,6 +2808,28 @@ QPoint VideoWidget::preparedOrigin(int index) const
                                     (target.height() - grown.height()) / 2);
 }
 
+// Die Striche liegen auf dem eingepassten Bild und werden in die Originalgröße
+// zurückgerechnet
+void VideoWidget::eraseAttachItem(int key, const Label::EraseMask &mask)
+{
+    const auto it = m_attachItems.find(key);
+    if (it == m_attachItems.end()) return;
+
+    const QSize target = preparedFrameSize(0);
+    QImage img = it->image.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    if (img.isNull() || target.isEmpty()) return;
+    const QSizeF fitted = QSizeF(img.size()).scaled(target, Qt::KeepAspectRatio);
+    QPainter p(&img);
+    p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    p.scale(img.width() / fitted.width(), img.height() / fitted.height());
+    p.translate(-(target.width()  - fitted.width())  / 2,
+                -(target.height() - fitted.height()) / 2);
+    Label::paintStrokes(p, mask, fitToMain(it->original), QPointF());
+    p.end();
+    it->image = QPixmap::fromImage(img);
+    m_attachScaled.remove(key);
+}
+
 // Radierung des Labels auf die Quellframes übertragen: die globale Maske auf
 // alle Bilder des Bereichs, die Bildmasken nur auf ihr jeweiliges Bild
 void VideoWidget::applyErase(const Label::EraseMask &global,
@@ -2326,7 +2840,7 @@ void VideoWidget::applyErase(const Label::EraseMask &global,
     QHash<int, Label::EraseMask> masks;
     if (!global.isEmpty())
     {
-        for (int key : rangeKeys()) masks[sourceIndex(key)] = global;
+        for (int key : rangeKeys()) masks[isAttachKey(key) ? key : sourceIndex(key)] = global;
     }
     for (auto it = perFrame.cbegin(); it != perFrame.cend(); ++it)
     {
@@ -2336,6 +2850,11 @@ void VideoWidget::applyErase(const Label::EraseMask &global,
     for (auto it = masks.cbegin(); it != masks.cend(); ++it)
     {
         const int i = it.key();
+        if (isAttachKey(i))
+        {
+            eraseAttachItem(i, it.value());
+            continue;
+        }
         if (i < 0 || i >= m_bigMap.size()) continue;
         QImage img = m_bigMap[i].toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
         QPainter p(&img);
@@ -2376,6 +2895,7 @@ bool VideoWidget::frameHasTransparency(int index) const
 // PingPong-Kopien liefern das Bild ihres Originals.
 QPixmap VideoWidget::preparedFrame(int index) const
 {
+    if (isAttachKey(index)) return attachFrame(index);
     index = sourceIndex(index);
     if (index < 0 || index >= m_bigMap.size()) return QPixmap();
 
@@ -2398,6 +2918,7 @@ QPixmap VideoWidget::preparedFrame(int index) const
 // Gleiche Rechnung wie preparedFrame(), nur auf den Maßen
 QSize VideoWidget::preparedFrameSize(int index) const
 {
+    if (isAttachKey(index)) index = 0;   // auf die Maße des Hauptvideos skaliert
     index = sourceIndex(index);
     if (index < 0 || index >= m_bigMap.size()) return QSize();
 
@@ -2539,7 +3060,8 @@ void VideoWidget::saveSpriteSheet(const QString &path)
     const QList<int> keys = selectedKeys();
     if (keys.isEmpty()) return;
 
-    const QPixmap grid = composeGrid(keys, findOptimalGrid(keys.size()), false);
+    const GridDims dims = findOptimalGrid(keys.size());
+    const QPixmap grid = composeGrid(keys, dims, gridCellSize(keys, dims), false);
 
     const QString pathExt = spriteFileName(path);
     if (grid.save(pathExt))

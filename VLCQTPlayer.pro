@@ -24,3 +24,5 @@ HEADERS += \
     VideoExporter.h \
     FrameExtractor.h \
     SpriteImportDialog.h
+
+win32:RC_ICONS = VideoConverter.ico

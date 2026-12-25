@@ -36,6 +36,11 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+# Programmsymbol: Qt nimmt IDI_ICON1 auch als Fenstersymbol
+if(WIN32)
+    target_sources(${PROJECT_NAME} PRIVATE VideoConverter.rc)
+endif()
+
 target_link_libraries(${PROJECT_NAME} PRIVATE
     Qt6::Core
     Qt6::Gui

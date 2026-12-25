@@ -383,13 +383,25 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
         if (w && w->window() == this)
         {
             // Vorschau eines Reglergriffs endet mit jeder anderen Aktion
-            if (obj != m_rangeSlider) endSliderPreview();
+            // – außer beim Ziehen aus der Vorschau, dort zählt das angezeigte Bild
+            const bool dragStart = obj == m_previewLabel && event->type() != QEvent::KeyPress
+                && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton;
+            if (obj != m_rangeSlider && !dragStart) endSliderPreview();
             if (event->type() == QEvent::KeyPress)
             {
                 const QKeyEvent *ke = static_cast<QKeyEvent *>(event);
                 if (handleNavigationKey(ke->key()) || handleToolKey(ke)) return true;
             }
         }
+    }
+    if ((obj == m_gridLabel || obj == m_previewLabel)
+        && (event->type() == QEvent::MouseButtonPress
+            || event->type() == QEvent::MouseButtonDblClick
+            || event->type() == QEvent::MouseMove
+            || event->type() == QEvent::MouseButtonRelease)
+        && handleGridMouse(obj, static_cast<QMouseEvent *>(event)))
+    {
+        return true;
     }
     if ((obj == m_gridLabel || obj == m_previewLabel)
         && event->type() == QEvent::MouseButtonRelease)
@@ -407,22 +419,116 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
             toggleView();
             return true;
         }
-        if (obj == m_gridLabel && me->button() == Qt::LeftButton)
-        {
-            // Klick auf ein Einzelbild schaltet es für die Generierung an bzw. ab
-            const int key = gridKeyAt(me->position().toPoint());
-            if (key >= 0)
-            {
-                setFrameEnabled(key, !frameEnabled(key));
-                return true;
-            }
-        }
     }
     if (obj == m_gridLabel && event->type() == QEvent::Resize && m_showingGrid)
     {
         fitGridPixmap();
     }
     return QMainWindow::eventFilter(obj, event);
+}
+
+// Linksklick setzt die aktuelle Bildposition, Strg+Linksklick schaltet das
+// Einzelbild an bzw. ab. Beides wirkt erst beim Loslassen, damit Ziehen weder
+// Position noch Auswahl ändert. true = Ereignis verbraucht
+bool VideoWidget::handleGridMouse(QObject *obj, const QMouseEvent *me)
+{
+    const QPoint pos = me->position().toPoint();
+    if (me->type() == QEvent::MouseMove)
+    {
+        if (obj != m_pressLabel || !(me->buttons() & Qt::LeftButton)) return false;
+        if ((pos - m_pressPos).manhattanLength() < QApplication::startDragDistance()) return true;
+
+        m_pressLabel = nullptr;
+        if (obj == m_gridLabel) dragFrame(m_pressKey);
+        else if (m_paused)      dragFrame(m_sliderPreview >= 0 ? m_sliderPreview : m_playIndex);
+        else                    dragPreviewVideo();
+        return true;
+    }
+    if (me->button() != Qt::LeftButton) return false;
+
+    if (me->type() != QEvent::MouseButtonRelease)
+    {
+        m_pressLabel = obj;
+        m_pressPos   = pos;
+        m_pressKey   = obj == m_gridLabel ? gridKeyAt(pos) : -1;
+        return true;
+    }
+    if (obj != m_pressLabel) return true;   // Ziehen ist schon erledigt
+    m_pressLabel = nullptr;
+
+    if (obj == m_previewLabel)
+    {
+        endSliderPreview();
+    }
+    else if (m_pressKey >= 0 && gridKeyAt(pos) == m_pressKey)
+    {
+        if (me->modifiers() & Qt::ControlModifier)
+        {
+            setFrameEnabled(m_pressKey, !frameEnabled(m_pressKey));
+        }
+        else
+        {
+            m_playIndex = m_pressKey;
+            displayCurrent();
+            restartPlayTimer();   // eine laufende Wiedergabe geht von hier weiter
+        }
+    }
+    return true;
+}
+
+// ─── Drag & Drop in andere Programme ────────────────────────────────────────
+
+QString VideoWidget::sourceBaseName() const
+{
+    const QString file = m_sourcePath.startsWith("http", Qt::CaseInsensitive)
+                             ? QUrl(m_sourcePath).fileName()
+                             : m_sourcePath;
+    QString base = QFileInfo(file).completeBaseName();
+    // Mit der Parameterliste würde das Ergebnis beim Öffnen als Sprite-Sheet gelten
+    static const QRegularExpression spriteList(R"(\(\d+_\d+_\d+_\d+(?:_\d+_\d+)?\)$)");
+    static const QRegularExpression forbidden(R"([<>:"/\\|?*\x00-\x1f])");
+    base.remove(spriteList);
+    base.replace(forbidden, "_");
+    return base.isEmpty() ? QString("video") : base;
+}
+
+void VideoWidget::dragFrame(int key)
+{
+    const QPixmap frame = preparedFrame(key);
+    if (m_fillingMap || frame.isNull()) return;
+
+    // Nummer wie am Bereichsregler; PingPong-Kopien tragen die ihres Originals
+    const QString name = sourceBaseName()
+                         + QString("_%1").arg(sourceIndex(key), 4, 10, QLatin1Char('0'));
+    const QString error = m_frameDrag.dragPng(this, frame, name);
+    if (!error.isEmpty()) logMessage("Ziehen fehlgeschlagen: " + error);
+}
+
+void VideoWidget::dragPreviewVideo()
+{
+    const QList<int> keys = selectedKeys();
+    if (m_fillingMap || keys.isEmpty()) return;
+    if (keys.size() == 1)
+    {
+        dragFrame(keys.first());
+        return;
+    }
+    QList<QImage> frames;
+    frames.reserve(keys.size());
+    for (int key : keys)
+    {
+        const auto it = m_previewFrames.constFind(key);
+        frames << (it != m_previewFrames.constEnd() ? *it : preparedFrame(key)).toImage();
+    }
+    const QString error = m_frameDrag.dragGif(this, frames, exportFps(), sourceBaseName(),
+                                              preparedFrame(m_playIndex));
+    if (!error.isEmpty()) logMessage("Ziehen fehlgeschlagen: " + error);
+}
+
+double VideoWidget::exportFps() const
+{
+    const int step = getSliderValues().step;
+    return step > 0 && m_delay > 0 ? 1000.0 / (m_delay * step) : 25.0;
 }
 
 // ─── Grid layout optimisation ────────────────────────────────────────────────
@@ -838,7 +944,7 @@ void VideoWidget::paintGrid()
     if (m_bigMap.isEmpty()) return;
 
     // Angezeigt werden alle Frames des Bereichs, damit sich abgewählte Frames
-    // per Klick wieder aufnehmen lassen
+    // per Strg+Klick wieder aufnehmen lassen
     m_displayKeys = rangeKeys();
     m_displayGrid = findOptimalGrid(m_displayKeys.size());
     QList<QPixmap> prepared;
@@ -1044,6 +1150,12 @@ void VideoWidget::speedValueChanged(int value)
 
 void VideoWidget::dragEnterEvent(QDragEnterEvent *event)
 {
+    // Eigene Frames nicht wieder annehmen, sonst ersetzen sie das geladene Video
+    if (event->source())
+    {
+        event->ignore();
+        return;
+    }
     if (event->mimeData()->hasUrls())
         event->acceptProposedAction();
 }
@@ -1139,6 +1251,7 @@ void VideoWidget::doDropEvent(const QString &pathAndUrl)
     if (pathAndUrl.isEmpty()) return;
     setLoadingFile(pathAndUrl);
     const QString path=pathAndUrl.split(",").first();
+    m_sourcePath = path;
     logMessage("Geöffnet: " + path);
     resetExportNameForVideo(path); // neues Video → Dateiname-Vorgabe neu setzen
     m_label->setDefaults();
@@ -2259,10 +2372,8 @@ QStringList VideoWidget::existingExportTargets(const QString &dir, const QString
 
 void VideoWidget::saveVideo(const QString &path)
 {
-    auto sliders = getSliderValues();
-
     VideoExporter::Options opts;
-    opts.fps        = (sliders.step > 0 && m_delay > 0) ? 1000.0 / (m_delay * sliders.step) : 25.0;
+    opts.fps        = exportFps();
     opts.outputPath = path;
     if (path.endsWith(".mp4", Qt::CaseInsensitive))      opts.format = VideoExporter::MP4;
     else if (path.endsWith(".gif", Qt::CaseInsensitive)) opts.format = VideoExporter::GIF;

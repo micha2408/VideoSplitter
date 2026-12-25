@@ -60,6 +60,12 @@ void VideoExporter::writeFrames(const QMap<int, QPixmap> &frames)
     }
 }
 
+QString VideoExporter::gifFilter(double fps)
+{
+    return QString("fps=%1,split[s0][s1];[s0]palettegen=max_colors=256[p];"
+                   "[s1][p]paletteuse=dither=bayer").arg(fps, 0, 'f', 3);
+}
+
 QStringList VideoExporter::buildArgs(const Options &opts, const QString &inputPattern) const
 {
     QStringList args;
@@ -92,8 +98,7 @@ QStringList VideoExporter::buildArgs(const Options &opts, const QString &inputPa
         args << "-y"
              << "-framerate" << QString::number(opts.fps, 'f', 3)
              << "-i" << inputPattern
-             << "-vf" << QString("fps=%1,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse=dither=bayer")
-                            .arg(opts.fps, 0, 'f', 3)
+             << "-vf" << gifFilter(opts.fps)
              << "-loop" << "0";            // loop forever
         break;
 

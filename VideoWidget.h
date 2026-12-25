@@ -17,6 +17,7 @@
 #include <QSettings>
 #include <QCheckBox>
 #include "Label.h"
+#include "FrameDrag.h"
 
 class RangeSlider;
 class QStackedWidget;
@@ -186,8 +187,8 @@ private:
     // prepared erhält auf Wunsch die aufbereiteten Frames in derselben Reihenfolge.
     QPixmap composeGrid(const QList<int> &keys, const GridDims &g, bool dimDisabled,
                         QList<QPixmap> *prepared = nullptr) const;
-    // Angezeigtes Grid im Frame Grabber: alle Frames des Bereichs, ein Klick auf
-    // ein Einzelbild schaltet es an bzw. ab
+    // Angezeigtes Grid im Frame Grabber: alle Frames des Bereichs. Klick auf ein
+    // Einzelbild setzt die Bildposition, Strg+Klick schaltet es an bzw. ab
     QPixmap          m_gridPixmap;
     GridDims         m_displayGrid = {1,1};
     QList<int>       m_displayKeys;
@@ -200,6 +201,20 @@ private:
     void updatePreview(int key);
     // Frame unter der Mausposition im Grid-Label, -1 = keiner
     int  gridKeyAt(const QPoint &pos) const;
+    // Linke Maustaste im Grid bzw. auf der Vorschau: Klick oder Drag & Drop
+    bool handleGridMouse(QObject *obj, const QMouseEvent *me);
+    QObject  *m_pressLabel = nullptr;   // Label mit gedrückter linker Taste
+    QPoint    m_pressPos;
+    int       m_pressKey   = -1;        // Frame unter der Maus beim Drücken (nur Grid)
+    FrameDrag m_frameDrag;
+    QString   m_sourcePath;             // geladene Datei oder URL
+    // Dateiname der Eingabe ohne Endung und Sprite-Parameter
+    QString sourceBaseName() const;
+    void dragFrame(int key);
+    // Laufende Vorschau als GIF ziehen (bei nur einem Frame als PNG)
+    void dragPreviewVideo();
+    // Bildrate des Exports aus Geschwindigkeit und Schrittweite
+    double exportFps() const;
     void setFrameEnabled(int index, bool on);
     // Anzahl der Frames, die der aktuelle Bereich exportiert (1 = Einzelbild)
     int exportFrameCount() const;

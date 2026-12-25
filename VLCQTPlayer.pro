@@ -13,6 +13,7 @@ SOURCES += \
     ComfyBgRemover.cpp \
     VideoExporter.cpp \
     FrameExtractor.cpp \
+    FrameDrag.cpp \
     SpriteImportDialog.cpp
 
 HEADERS += \
@@ -23,6 +24,7 @@ HEADERS += \
     ComfyBgRemover.h \
     VideoExporter.h \
     FrameExtractor.h \
+    FrameDrag.h \
     SpriteImportDialog.h
 
 win32:RC_ICONS = VideoConverter.ico

@@ -28,6 +28,8 @@ qt_add_executable(${PROJECT_NAME} ${WIN32_FLAG}
     VideoExporter.h
     FrameExtractor.cpp
     FrameExtractor.h
+    FrameDrag.cpp
+    FrameDrag.h
     SpriteImportDialog.cpp
     SpriteImportDialog.h
 )

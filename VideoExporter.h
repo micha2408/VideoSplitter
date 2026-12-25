@@ -25,6 +25,8 @@ public:
     // frames: index -> pixmap (already cropped/processed)
     void exportFrames(const QMap<int, QPixmap> &frames, const Options &opts);
     void cancel();
+    // ffmpeg-Filter für GIF mit eigener Farbpalette
+    static QString gifFilter(double fps);
 
 signals:
     void progress(int done, int total);

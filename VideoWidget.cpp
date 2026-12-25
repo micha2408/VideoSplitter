@@ -138,6 +138,12 @@ VideoWidget::VideoWidget(QWidget *parent)
     QAction *actPingPong = menuEdit->addAction("PingPong (rückwärts anhängen)");
     actPingPong->setCheckable(true);
     connect(actPingPong, &QAction::toggled, this, &VideoWidget::setPingPong);
+    QAction *actAttach = menuEdit->addAction("VideoAnhang");
+    actAttach->setCheckable(true);
+    connect(actAttach, &QAction::toggled, this, &VideoWidget::setVideoAttach);
+    // Höchstens einer von beiden ist aktiv, der andere ist solange gesperrt
+    connect(actPingPong, &QAction::toggled, actAttach,   &QAction::setDisabled);
+    connect(actAttach,   &QAction::toggled, actPingPong, &QAction::setDisabled);
     menuEdit->addSeparator();
     // Aus dem Menü startet der Radierer immer in der Bildmitte
     menuEdit->addAction("Radieren  [R]",         this, [this] { triggerTool(Qt::Key_R, true); });
@@ -257,6 +263,21 @@ VideoWidget::VideoWidget(QWidget *parent)
     m_gridLabel->setStyleSheet("background-color: #111;");
     m_gridLabel->installEventFilter(this);
 
+    m_attachLabel = new QLabel(gridPage);
+    m_attachLabel->setAlignment(Qt::AlignCenter);
+    m_attachLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    m_attachLabel->setMinimumHeight(120);
+    m_attachLabel->setStyleSheet("background-color: #111;");
+    // Nimmt selbst noch nichts an, sonst ersetzt ein Video von hier das Hauptvideo
+    m_attachLabel->setAcceptDrops(true);
+    m_attachLabel->installEventFilter(this);
+    m_attachLabel->hide();
+
+    m_gridColumn = new QVBoxLayout;
+    m_gridColumn->setSpacing(4);
+    m_gridColumn->addWidget(m_gridLabel, 1);
+    m_gridColumn->addWidget(m_attachLabel, 1);
+
     m_previewLabel = new QLabel(gridPage);
     m_previewLabel->setAlignment(Qt::AlignCenter);
     m_previewLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
@@ -265,7 +286,7 @@ VideoWidget::VideoWidget(QWidget *parent)
     m_previewLabel->setMaximumWidth(360);
     m_previewLabel->installEventFilter(this);
 
-    gridLayout->addWidget(m_gridLabel, 3);
+    gridLayout->addLayout(m_gridColumn, 3);
     gridLayout->addWidget(m_previewLabel, 1);
     m_stack->addWidget(gridPage);  // index 1
 
@@ -403,7 +424,7 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
     {
         return true;
     }
-    if ((obj == m_gridLabel || obj == m_previewLabel)
+    if ((obj == m_gridLabel || obj == m_attachLabel || obj == m_previewLabel)
         && event->type() == QEvent::MouseButtonRelease)
     {
         const QMouseEvent *me = static_cast<QMouseEvent*>(event);
@@ -423,6 +444,10 @@ bool VideoWidget::eventFilter(QObject *obj, QEvent *event)
     if (obj == m_gridLabel && event->type() == QEvent::Resize && m_showingGrid)
     {
         fitGridPixmap();
+    }
+    if (obj == m_attachLabel && event->type() == QEvent::Resize && m_showingGrid)
+    {
+        drawAttachPlaceholder();
     }
     return QMainWindow::eventFilter(obj, event);
 }
@@ -888,6 +913,14 @@ void VideoWidget::setPingPong(bool on)
     else               updateTitle();
 }
 
+void VideoWidget::setVideoAttach(bool on)
+{
+    m_videoAttach = on;
+    m_attachLabel->setVisible(on);
+    logMessage(on ? "VideoAnhang an" : "VideoAnhang aus");
+    if (m_showingGrid) paintGrid();
+}
+
 QSize VideoWidget::gridCellSize(const QList<int> &keys, const GridDims &g) const
 {
     // Einzelbild: kein quadratisches Sheet erzwingen – die längere Seite bekommt
@@ -967,6 +1000,11 @@ void VideoWidget::paintGrid()
             .arg(QString::number(cellAspect, 'f', 2))
             .arg(m_grid.cols * m_grid.rows - sel.size()));
 
+    // Das untere Panel ist mindestens so hoch wie eine Zeile des oberen Grids
+    m_gridColumn->setStretch(0, m_displayGrid.rows);
+    m_gridColumn->setStretch(1, 1);
+    drawAttachPlaceholder();
+
     m_sliderPreview = -1;
     fitGridPixmap();
     updatePreview(m_playIndex);
@@ -990,6 +1028,31 @@ void VideoWidget::fitGridPixmap()
     const int y0 = (m_gridLabel->height() - m_gridScaled.height()) / 2;
     m_gridDrawRect = QRect(QPoint(x0, y0), m_gridScaled.size());
     drawGridMarker();
+}
+
+void VideoWidget::drawAttachPlaceholder()
+{
+    if (!m_videoAttach || m_bigMap.isEmpty()) return;
+
+    // Gleiches Seitenverhältnis wie die Einzelbilder darüber
+    constexpr int kMargin = 8;
+    const QSize panel = m_attachLabel->size();
+    const QSize cell  = preparedFrameSize(getSliderValues().first)
+                           .scaled(panel - QSize(2 * kMargin, 2 * kMargin), Qt::KeepAspectRatio);
+    if (cell.isEmpty()) return;
+
+    const qreal dpr = m_attachLabel->devicePixelRatioF();
+    QPixmap pixmap(panel * dpr);
+    pixmap.setDevicePixelRatio(dpr);
+    pixmap.fill(Qt::transparent);
+    QPainter p(&pixmap);
+    QRect frame(QPoint(), cell);
+    frame.moveCenter(QRect(QPoint(), panel).center());
+    p.setPen(QPen(QColor(0x88, 0x88, 0x88), 2, Qt::DashLine));
+    p.drawRect(frame);
+    p.setPen(QColor(0xb0, 0xb0, 0xb0));
+    p.drawText(frame.adjusted(4, 4, -4, -4), Qt::AlignCenter | Qt::TextWordWrap, "VideoAnhang\n(noch leer)");
+    m_attachLabel->setPixmap(pixmap);
 }
 
 // Aktuellen Frame im Grid farbig umrahmen. Der Rahmen kommt erst auf die

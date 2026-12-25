@@ -21,6 +21,7 @@
 
 class RangeSlider;
 class QStackedWidget;
+class QVBoxLayout;
 class ComfyBgRemover;
 class VideoExporter;
 class FrameExtractor;
@@ -62,6 +63,11 @@ private:
     // Schlüssel (Original oder PingPong-Kopie) → Index in m_bigMap
     int  sourceIndex(int key) const;
     void setPingPong(bool on);
+    // VideoAnhang-Modus: das Grid bekommt ein unteres Panel für ein eigenes,
+    // vom Bereichsregler unabhängiges Video. Schließt PingPong aus.
+    // Das Laden dieses Videos folgt später, bisher ist nur der Platz reserviert.
+    bool m_videoAttach = false;
+    void setVideoAttach(bool on);
     // Transparenz-Prüfung je Frame, gemerkt über QPixmap::cacheKey()
     mutable QHash<qint64, bool> m_alphaCache;
     int  m_delay      = 0;
@@ -71,6 +77,8 @@ private:
     QStackedWidget *m_stack;
     Label          *m_label;         // stack page 0: video view
     QLabel         *m_gridLabel;     // sprite sheet (inside grid page)
+    QLabel         *m_attachLabel;   // unteres Panel für den VideoAnhang (inside grid page)
+    QVBoxLayout    *m_gridColumn;    // Sprite-Sheet und VideoAnhang untereinander
     QLabel         *m_previewLabel;  // animated preview (inside grid page)
     QLabel         *m_labelLower;
     QLabel         *m_labelUpper;
@@ -195,6 +203,8 @@ private:
     QRect            m_gridDrawRect;   // Lage des skalierten Grids im Label
     QPixmap          m_gridScaled;     // skaliertes Grid ohne Rahmen
     void fitGridPixmap();
+    // Reservierten Platz für einen Frame in das untere Panel zeichnen
+    void drawAttachPlaceholder();
     // Rahmen um den aktuellen Frame auf das skalierte Grid zeichnen
     void drawGridMarker();
     // Vorschau rechts neben dem Grid auf den aktuellen Frame setzen
